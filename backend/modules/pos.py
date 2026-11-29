@@ -1,7 +1,7 @@
 # backend/modules/pos.py
 # UPDATED:
-#   1. Compact thermal receipt layout to save paper.
-#   2. Fixed line items (Name, Qty, Price, Total).
+#   1. Compact thermal receipt layout (Line items in one row).
+#   2. Added Total Items Sold and Total Quantity Sold lines.
 #   3. Checkout Complete screen (checkout_complete = True).
 #   4. Fixed receipt phone number to 0782905853 and added Motto.
 
@@ -51,7 +51,8 @@ CLEANTER_HEALTH_URL = "http://localhost:9100/health"
 def _cleanter_payload_from_state():
     """
     Build a highly compact Cleanter-compatible receipt payload.
-    Fixed to show line items, totals, and save paper.
+    Items are formatted on ONE LINE with Name, Qty, Price, and Total.
+    Includes total items and total quantity sold.
     """
     cart = st.session_state.get("last_cart", [])
     receipt_no = st.session_state.get("last_receipt_no", "N/A")
@@ -86,12 +87,18 @@ def _cleanter_payload_from_state():
         content.append({"type": "text", "text": f"Phone: {customer_phone}", "size": "small"})
     content.append({"type": "divider"})
 
-    # --- LINE ITEMS (Fixed format) ---
+    # --- LINE ITEMS (One Row per item) ---
+    total_lines = 0
+    total_qty_sold = 0.0
+    
     for item in cart:
-        name = str(item.get("name", "Item"))[:20]
+        name = str(item.get("name", "Item"))[:16]
         qty = float(item.get("qty", 1))
         line_total = float(item.get("total", 0))
         price = float(item.get("price", 0))
+
+        total_lines += 1
+        total_qty_sold += qty
 
         # Format Qty cleanly (remove .0 if integer)
         if qty.is_integer():
@@ -99,18 +106,11 @@ def _cleanter_payload_from_state():
         else:
             qty_str = f"{qty:.2f}"
 
-        # Line 1: Product Name (Left) and Total Price (Right)
-        content.append({
-            "type": "row",
-            "left": name,
-            "right": f"${line_total:.2f}",
-            "size": "small"
-        })
-        
-        # Line 2: Qty x Price (Indented or just small text)
+        # Single Line: Name Qty x Price Total
+        # Example: Dandy 2x $0.05 $0.10
         content.append({
             "type": "text",
-            "text": f"  {qty_str} x ${price:.2f}",
+            "text": f"{name} {qty_str}x ${price:.2f} ${line_total:.2f}",
             "size": "small"
         })
 
@@ -118,6 +118,11 @@ def _cleanter_payload_from_state():
 
     # --- TOTALS ---
     content.append({"type": "row", "left": "Subtotal", "right": f"${subtotal:.2f}", "size": "small"})
+    
+    # NEW: Item Counts
+    content.append({"type": "row", "left": "Items Sold", "right": f"{int(total_lines)}", "size": "small"})
+    content.append({"type": "row", "left": "Total Qty", "right": f"{total_qty_sold:.2f}", "size": "small"})
+
     if discount > 0:
         content.append({"type": "row", "left": "Discount", "right": f"-${discount:.2f}", "size": "small"})
     if tax > 0:
