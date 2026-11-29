@@ -191,7 +191,7 @@ def _cleanter_payload_from_state():
     # --- FOOTER ---
     content.append({"type": "divider"})
     content.append({"type": "text", "text": "Thank you for shopping!", "align": "center", "size": "small"})
-    content.append({"type": "text", "text": "Phone: 078-290-5853", "align": "center", "size": "small"})
+    content.append({"type": "text", "text": "Phone: 071-395-5305", "align": "center", "size": "small"})
     content.append({"type": "text", "text": "Phone: 077-606-7967", "align": "center", "size": "small"})
     content.append({"type": "feed", "lines": 1})
 
