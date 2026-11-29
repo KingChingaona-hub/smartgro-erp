@@ -1,9 +1,12 @@
 # backend/modules/pos.py
 # UPDATED:
 #   1. Compact thermal receipt layout (Line items in one row).
-#   2. Added Total Items Sold and Total Quantity Sold lines.
+#   2. Total Items Sold and Total Quantity Sold lines.
 #   3. Checkout Complete screen (checkout_complete = True).
-#   4. Fixed receipt phone number to 0782905853 and added Motto.
+#   4. Date printed as "2026 Nov 29 18:34" (month name = no 2/3 confusion).
+#   5. Short receipt number format: R-YYMMDD-HHMM (e.g. R-261129-1834).
+#   6. Date and receipt printed at size "normal" (larger, clearer).
+#   7. No emojis.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -48,11 +51,34 @@ CLEANTER_PRINT_URL = "http://localhost:9100/print"
 CLEANTER_HEALTH_URL = "http://localhost:9100/health"
 
 
+# ---------- HELPERS FOR DATE & RECEIPT NUMBER ----------
+
+def _friendly_date():
+    """
+    Human-friendly date string with month name to prevent digit confusion
+    (e.g. '2026 Nov 29 18:34' instead of '2026-11-29 18:34').
+    """
+    now = datetime.now()
+    return now.strftime("%Y %b %d %H:%M")   # e.g. 2026 Nov 29 18:34
+
+
+def _short_receipt_number():
+    """
+    Short receipt number that the printer can print clearly.
+    Format: R-YYMMDD-HHMM  ->  R-261129-1834
+    Avoids the 2-vs-3 confusion by limiting digit groups.
+    """
+    now = datetime.now()
+    return now.strftime("R-%y%m%d-%H%M")    # e.g. R-261129-1834
+
+
 def _cleanter_payload_from_state():
     """
-    Build a highly compact Cleanter-compatible receipt payload.
-    Items are formatted on ONE LINE with Name, Qty, Price, and Total.
-    Includes total items and total quantity sold.
+    Build a Cleanter-compatible receipt payload.
+
+    Line items: Name (left) | Qty x Price (middle) | Line Total (far right).
+    Also prints Total Items Sold and Total Quantity Sold.
+    Date and receipt number use larger font + non-confusable formats.
     """
     cart = st.session_state.get("last_cart", [])
     receipt_no = st.session_state.get("last_receipt_no", "N/A")
@@ -79,20 +105,37 @@ def _cleanter_payload_from_state():
     })
     content.append({"type": "divider"})
 
-    # --- METADATA ---
-    content.append({"type": "text", "text": f"Receipt: {receipt_no}", "size": "small"})
-    content.append({"type": "text", "text": f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}", "size": "small"})
-    content.append({"type": "text", "text": f"Customer: {customer_name}", "size": "small"})
+    # --- METADATA (date & receipt in larger, non-ambiguous format) ---
+    content.append({
+        "type": "text",
+        "text": f"Receipt: {receipt_no}",
+        "size": "normal",
+        "bold": True,
+    })
+    content.append({
+        "type": "text",
+        "text": f"Date: {_friendly_date()}",
+        "size": "normal",
+    })
+    content.append({
+        "type": "text",
+        "text": f"Customer: {customer_name}",
+        "size": "small",
+    })
     if customer_phone:
-        content.append({"type": "text", "text": f"Phone: {customer_phone}", "size": "small"})
+        content.append({
+            "type": "text",
+            "text": f"Phone: {customer_phone}",
+            "size": "small",
+        })
     content.append({"type": "divider"})
 
-    # --- LINE ITEMS (One Row per item with right-aligned total) ---
+    # --- LINE ITEMS (one row per item) ---
     total_lines = 0
     total_qty_sold = 0.0
-    
+
     for item in cart:
-        name = str(item.get("name", "Item"))[:16]
+        name = str(item.get("name", "Item"))[:14]
         qty = float(item.get("qty", 1))
         line_total = float(item.get("total", 0))
         price = float(item.get("price", 0))
@@ -100,26 +143,29 @@ def _cleanter_payload_from_state():
         total_lines += 1
         total_qty_sold += qty
 
-        # Format Qty cleanly (remove .0 if integer)
         if qty.is_integer():
             qty_str = f"{int(qty)}"
         else:
             qty_str = f"{qty:.2f}"
 
-        # Line: Name Qty x Price [right-aligned] Total
-        # Example: Dandy        1 x $0.05     $0.05
+        line_text = (
+            f"{name:<14} "
+            f"{qty_str:>3}"
+            f" x "
+            f"{price:<5.2f}"
+            f"{line_total:>7.2f}"
+        )
+
         content.append({
             "type": "text",
-            "text": f"{name:<16} {qty_str:>3} x ${price:<5.2f} ${line_total:>6.2f}",
-            "size": "small"
+            "text": line_text,
+            "size": "small",
         })
 
     content.append({"type": "divider"})
 
     # --- TOTALS ---
     content.append({"type": "row", "left": "Subtotal", "right": f"${subtotal:.2f}", "size": "small"})
-    
-    # NEW: Item Counts
     content.append({"type": "row", "left": "Items Sold", "right": f"{int(total_lines)}", "size": "small"})
     content.append({"type": "row", "left": "Total Qty", "right": f"{total_qty_sold:.2f}", "size": "small"})
 
@@ -127,7 +173,7 @@ def _cleanter_payload_from_state():
         content.append({"type": "row", "left": "Discount", "right": f"-${discount:.2f}", "size": "small"})
     if tax > 0:
         content.append({"type": "row", "left": "Tax", "right": f"${tax:.2f}", "size": "small"})
-    
+
     content.append({"type": "row", "left": "TOTAL", "right": f"${final_total:.2f}", "bold": True, "size": "normal"})
 
     # --- PAYMENT ---
@@ -139,19 +185,14 @@ def _cleanter_payload_from_state():
     # --- FOOTER ---
     content.append({"type": "divider"})
     content.append({"type": "text", "text": "Thank you for shopping!", "align": "center", "size": "small"})
-    content.append({"type": "text", "text": "0713955305 / 0776067967", "align": "center", "size": "small"})
-    
-    # Reduced feed from 3 lines to 1 to save paper
+    content.append({"type": "text", "text": "0782905853 / 0776067967", "align": "center", "size": "small"})
     content.append({"type": "feed", "lines": 1})
 
     return {"content": content}
 
 
 def render_thermal_print_button(payload_dict, show_success_return=False):
-    """
-    Render a button that sends the receipt payload to Cleanter using the
-    browser's own JavaScript fetch().
-    """
+    """Render a button that sends the receipt payload to Cleanter via browser fetch."""
     payload_json = json.dumps(payload_dict)
 
     success_js = ""
@@ -291,7 +332,6 @@ def init_session():
         st.session_state.customer_name_input = "Walk-in"
     if "customer_phone_input" not in st.session_state:
         st.session_state.customer_phone_input = ""
-    # tracks whether we are on the Checkout Complete screen
     if "checkout_complete" not in st.session_state:
         st.session_state.checkout_complete = False
 
@@ -619,9 +659,7 @@ def pos_page():
     if st.session_state.get("checkout_complete", False) and st.session_state.get("receipt", ""):
         st.subheader("Checkout Complete - Receipt")
         st.success("Transaction completed successfully.")
-        st.caption(
-            "Option 1: Print to Thermal. Option 2: Skip printing and start a new sale."
-        )
+        st.caption("Option 1: Print to Thermal. Option 2: Skip printing and start a new sale.")
 
         action_col1, action_col2 = st.columns(2)
 
@@ -706,7 +744,6 @@ def pos_page():
                         unsafe_allow_html=True,
                     )
 
-        # Stop rendering the shopping UI while on the receipt screen.
         return
 
     # ============================================================
@@ -714,9 +751,7 @@ def pos_page():
     # ============================================================
     left_col, right_col = st.columns([3, 2], gap="medium")
 
-    # ============================================================
-    # LEFT COLUMN - products, quick actions, cart
-    # ============================================================
+    # LEFT COLUMN
     with left_col:
         if products_df.empty:
             st.warning(f"No products found for branch {user_branch}.")
@@ -725,7 +760,7 @@ def pos_page():
                 st.rerun()
             return
 
-        # Quick action products (compact 3-col grid)
+        # Quick action products
         sales_df = load_sales(branch_id=user_branch)
         if not sales_df.empty and "name" in sales_df.columns:
             top_products = sales_df.groupby("name")["items"].sum().nlargest(6).index.tolist()
@@ -753,15 +788,11 @@ def pos_page():
                                 cart, product, 1.0, is_dec
                             )
                             if exceeded:
-                                st.toast(
-                                    f"Stock limit reached ({float(product['stock']):.2f})"
-                                )
+                                st.toast(f"Stock limit reached ({float(product['stock']):.2f})")
                             elif added_new:
                                 st.toast(f"Added {product['name']}")
                             else:
-                                qty_text = (
-                                    f"{new_qty:.2f}" if is_dec else f"{int(new_qty)}"
-                                )
+                                qty_text = f"{new_qty:.2f}" if is_dec else f"{int(new_qty)}"
                                 st.toast(f"Updated {product['name']} to qty {qty_text}")
 
         # Search + add
@@ -833,31 +864,23 @@ def pos_page():
                     elif final_qty <= 0:
                         st.toast("Enter a valid quantity or amount")
                     elif final_qty > product["stock"]:
-                        st.toast(
-                            f"Only {product['stock']:.2f} available for {product['name']}"
-                        )
+                        st.toast(f"Only {product['stock']:.2f} available for {product['name']}")
                     else:
                         added_new, new_qty, exceeded = add_item_to_cart(
                             cart, product, final_qty, is_decimal
                         )
                         if exceeded:
-                            st.toast(
-                                f"Stock limit reached ({float(product['stock']):.2f})"
-                            )
+                            st.toast(f"Stock limit reached ({float(product['stock']):.2f})")
                         elif added_new:
-                            qty_text = (
-                                f"{final_qty:.2f}" if is_decimal else f"{int(final_qty)}"
-                            )
+                            qty_text = f"{final_qty:.2f}" if is_decimal else f"{int(final_qty)}"
                             st.toast(f"Added {product['name']} x{qty_text}")
                         else:
-                            qty_text = (
-                                f"{new_qty:.2f}" if is_decimal else f"{int(new_qty)}"
-                            )
+                            qty_text = f"{new_qty:.2f}" if is_decimal else f"{int(new_qty)}"
                             st.toast(f"Updated {product['name']} to qty {qty_text}")
 
         st.markdown("---")
 
-        # Cart display (compact rows)
+        # Cart display
         st.markdown(f"**Cart ({len(cart)} items)**")
 
         if not cart:
@@ -887,9 +910,7 @@ def pos_page():
                         remove_from_cart(idx)
                         st.rerun()
 
-    # ============================================================
-    # RIGHT COLUMN - totals, customer, payment, checkout
-    # ============================================================
+    # RIGHT COLUMN
     with right_col:
         if not cart:
             st.info("Add items to see totals and checkout.")
@@ -898,7 +919,7 @@ def pos_page():
         cart_df = pd.DataFrame(cart)
         subtotal = cart_df["total"].sum()
 
-        # Totals + discount + tax
+        # Totals
         st.markdown("**Totals**")
         t1, t2 = st.columns(2)
         with t1:
@@ -912,9 +933,7 @@ def pos_page():
                 key="discount_value", label_visibility="collapsed",
             )
 
-        tax_rate = st.number_input(
-            "Tax %", min_value=0.0, value=0.0, key="tax_rate"
-        )
+        tax_rate = st.number_input("Tax %", min_value=0.0, value=0.0, key="tax_rate")
 
         discount_amount = 0
         if discount_type == "PERCENT":
@@ -1032,7 +1051,7 @@ def pos_page():
                 else:
                     st.warning(f"Credit approved: {msg}")
 
-        # Loyalty points
+        # Loyalty
         points_earned = 0
         points_used = 0
         if customer_phone_clean and payment_method != "CREDIT":
@@ -1058,9 +1077,7 @@ def pos_page():
                         if ok:
                             final_total -= disc
                             points_used = points_to_redeem
-                            st.success(
-                                f"Redeemed {points_to_redeem} points for -${disc:.2f}"
-                            )
+                            st.success(f"Redeemed {points_to_redeem} points for -${disc:.2f}")
 
         st.markdown("---")
 
@@ -1097,8 +1114,10 @@ def pos_page():
                         _drop_product_cache()
                         st.stop()
 
-                    receipt_no = datetime.now().strftime("%Y%m%d%H%M%S")
+                    # ---- Short, clear receipt number ----
+                    receipt_no = _short_receipt_number()
                     st.session_state.receipt_no = receipt_no
+
                     shift_id = (
                         st.session_state.branch_shift_id
                         or st.session_state.get("shift_id", "")
@@ -1144,8 +1163,7 @@ def pos_page():
                                 customer_phone=customer_phone_clean,
                                 discount_amount=discount_amount,
                                 discount_percent=(
-                                    discount_value
-                                    if discount_type == "PERCENT" else 0
+                                    discount_value if discount_type == "PERCENT" else 0
                                 ),
                                 tax_amount=tax_amount, tax_percent=tax_rate,
                                 cash_received=cash_received, change=change,
@@ -1184,7 +1202,6 @@ def pos_page():
                         st.session_state.receipt = receipt_text
                         st.session_state.last_receipt = receipt_text
                         st.session_state.show_receipt = True
-                        # NEW: switch to Checkout Complete screen immediately
                         st.session_state.checkout_complete = True
                         st.session_state.cart = []
                         st.session_state.checkout_processing = False
@@ -1209,7 +1226,7 @@ def pos_page():
                             st.rerun()
 
     # ============================================================
-    # LAST RECEIPT (REPRINT) - only when not on Checkout Complete
+    # LAST RECEIPT (REPRINT)
     # ============================================================
     if (
         st.session_state.last_receipt
