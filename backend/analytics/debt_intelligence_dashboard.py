@@ -11,22 +11,41 @@
 #   branch_id = "__ALL__"       -> aggregate across all branches (owner only)
 #
 # This replaces the legacy CSV-backed debtors_engine / debt_notifications stack.
+#
+# CHANGES IN THIS REVISION
+# 1. FIXED crash: removed the import of get_written_off_credits (it does not
+#    exist in backend.core.floating_financials, so the whole page failed to
+#    load). get_bad_debt_credits already returns BOTH BAD_DEBT and WRITTEN_OFF
+#    credits; they are now split by status here.
+# 2. FIXED "All Branches": the core getters only read ONE branch (None means
+#    the session branch), so the owner view was not aggregating. We now loop
+#    over every branch and combine the results.
+# 3. FIXED branch priority: current_branch_code first, then user_branch, same
+#    as POS / Debtors / core.
+# 4. FIXED double counting: "Outstanding Credit" now counts only live credits
+#    (ACTIVE / PARTIAL_PAID). Bad-debt and written-off balances are reported
+#    separately, so they are no longer counted twice in the totals.
+# 5. FIXED "Total At-Risk": no longer adds change owed TO customers (a
+#    liability) to money owed BY customers (a receivable). At-risk is now
+#    overdue credit + bad debt + written-off credit. Change is shown on its
+#    own line as "Change Owed to Customers".
+# 6. Written-off changes are now shown (they were loaded but never used).
+# 7. Overdue messages carry the real credit_id / change_id as record_id.
+# 8. Removed the redundant get_change_summary() fallback (it only re-read the
+#    same table and ignored the selected branch).
 
 import streamlit as st
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime
 import re
 
 from backend.core.db_adapter import load_branches
 
 from backend.core.floating_financials import (
     get_credit_records,
-    get_credit_summary,
     get_overdue_credits,
     get_bad_debt_credits,
-    get_written_off_credits,
     get_change_records,
-    get_change_summary,
     get_overdue_changes,
     get_written_off_changes,
 )
@@ -36,15 +55,18 @@ from backend.core.floating_financials import (
 # BRANCH RESOLUTION
 # ==============================
 ALL_BRANCHES = "__ALL__"
+LIVE_CREDIT_STATUSES = ["ACTIVE", "PARTIAL_PAID"]
+LIVE_CHANGE_STATUSES = ["UNCOLLECTED", "PARTIAL_COLLECTED"]
 
 
 def _resolve_branch(branch_id=None):
+    """Session branch, same priority as POS / Debtors / core."""
     if branch_id is not None:
         return branch_id
     try:
         return (
-            st.session_state.get("user_branch")
-            or st.session_state.get("current_branch_code")
+            st.session_state.get("current_branch_code")
+            or st.session_state.get("user_branch")
             or "HO"
         )
     except Exception:
@@ -70,34 +92,46 @@ def _branch_label(branch_id):
     return str(branch_id)
 
 
-def _filter_by_branch(df, branch_id):
-    """Filter a floating_financials DataFrame by branch when the column exists."""
-    if df is None or df.empty:
-        return pd.DataFrame()
-    if _is_all_branches(branch_id):
-        return df
-    if "branch_id" not in df.columns:
-        return df  # older floating_financials didn't tag branch; assume caller scoped upstream
-    return df[df["branch_id"].astype(str).str.upper() == str(branch_id).upper()].copy()
+def _all_branch_ids():
+    """Every branch id, for the owner's company-wide view."""
+    try:
+        bdf = load_branches()
+        if bdf is not None and not bdf.empty and "branch_id" in bdf.columns:
+            ids = [str(b).strip() for b in bdf["branch_id"].dropna().unique().tolist() if str(b).strip()]
+            if ids:
+                return ids
+    except Exception:
+        pass
+    return [str(_resolve_branch(None))]
 
 
 def _safe_records(getter, branch_id, **kwargs):
     """
-    Call a floating_financials getter, trying branch_id first, then falling
-    back to post-filtering. Never raises.
+    Call a floating_financials getter for one branch, or for every branch when
+    branch_id is ALL_BRANCHES (results are combined and tagged with branch_id).
+    Never raises.
     """
     try:
-        try:
-            df = getter(branch_id=branch_id, **kwargs) if not _is_all_branches(branch_id) \
-                else getter(**kwargs)
-        except TypeError:
-            df = getter(**kwargs)
-            df = _filter_by_branch(df, branch_id)
-        if df is None:
-            return pd.DataFrame()
-        return _filter_by_branch(df, branch_id)
+        if _is_all_branches(branch_id):
+            frames = []
+            for b in _all_branch_ids():
+                try:
+                    df = getter(branch_id=b, **kwargs)
+                except Exception as e:
+                    print(f"[debt_intelligence] {getter.__name__}({b}) failed: {e}")
+                    continue
+                if df is None or df.empty:
+                    continue
+                df = df.copy()
+                if "branch_id" not in df.columns:
+                    df["branch_id"] = b
+                frames.append(df)
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+        df = getter(branch_id=branch_id, **kwargs)
+        return df if df is not None else pd.DataFrame()
     except Exception as e:
-        print(f"[debt_intelligence] getter {getter.__name__} failed: {e}")
+        print(f"[debt_intelligence] getter {getattr(getter, '__name__', '?')} failed: {e}")
         return pd.DataFrame()
 
 
@@ -110,28 +144,39 @@ def _to_float(series_or_value, default=0.0):
         return default
 
 
+def _severity(days_overdue):
+    if days_overdue <= 7:
+        return "Gentle Reminder", "🔔"
+    if days_overdue <= 30:
+        return "Follow Up", "⚠️"
+    if days_overdue <= 60:
+        return "URGENT", "🚨"
+    return "FINAL NOTICE", "⛔"
+
+
 # ==============================
 # OVERDUE MESSAGE GENERATOR (replaces debt_notifications.py)
 # ==============================
 def get_overdue_messages(branch_id=None):
     """
     Generate overdue notification messages for credits and changes.
-    Sourced from Floating Financials, scoped to a branch.
+    Sourced from Floating Financials, scoped to a branch (or all branches).
     """
     branch_id = _resolve_branch(branch_id)
     messages = []
+    now = pd.Timestamp.now()
 
     # ---- Overdue credits ----
     try:
         credits = _safe_records(get_overdue_credits, branch_id)
         if not credits.empty:
-            now = pd.Timestamp.now()
-            date_col = None
-            for c in ["due_date", "expected_repayment_date", "due_on", "date_due"]:
-                if c in credits.columns:
-                    date_col = c
-                    break
+            date_col = next(
+                (c for c in ["expected_repayment_date", "due_date", "due_on", "date_due"]
+                 if c in credits.columns),
+                None,
+            )
             if date_col:
+                credits = credits.copy()
                 credits[date_col] = pd.to_datetime(credits[date_col], errors="coerce")
                 for _, row in credits.iterrows():
                     due = row[date_col]
@@ -145,26 +190,18 @@ def get_overdue_messages(branch_id=None):
                     if balance <= 0:
                         continue
 
-                    if days_overdue <= 7:
-                        severity, emoji = "Gentle Reminder", "🔔"
-                    elif days_overdue <= 30:
-                        severity, emoji = "Follow Up", "⚠️"
-                    elif days_overdue <= 60:
-                        severity, emoji = "URGENT", "🚨"
-                    else:
-                        severity, emoji = "FINAL NOTICE", "⛔"
-
+                    severity, emoji = _severity(days_overdue)
                     customer = str(row.get("customer_name", "Unknown"))
-                    phone = str(row.get("phone", ""))
                     messages.append({
                         "type": "credit",
+                        "branch": str(row.get("branch_id", "")),
                         "customer": customer,
-                        "phone": phone,
+                        "phone": str(row.get("phone", "") or ""),
                         "balance": f"${balance:.2f}",
                         "balance_raw": balance,
                         "days_overdue": days_overdue,
                         "severity": severity,
-                        "record_id": str(row.get("id", "")),
+                        "record_id": str(row.get("credit_id", "")),
                         "message": (
                             f"{emoji} {severity}: Dear {customer}, "
                             f"your outstanding balance of ${balance:.2f} "
@@ -179,13 +216,13 @@ def get_overdue_messages(branch_id=None):
     try:
         changes = _safe_records(get_overdue_changes, branch_id)
         if not changes.empty:
-            now = pd.Timestamp.now()
-            date_col = None
-            for c in ["due_date", "expected_collection_date", "due_on", "date_due"]:
-                if c in changes.columns:
-                    date_col = c
-                    break
+            date_col = next(
+                (c for c in ["expected_collection_date", "due_date", "due_on", "date_due"]
+                 if c in changes.columns),
+                None,
+            )
             if date_col:
+                changes = changes.copy()
                 changes[date_col] = pd.to_datetime(changes[date_col], errors="coerce")
                 for _, row in changes.iterrows():
                     due = row[date_col]
@@ -199,26 +236,18 @@ def get_overdue_messages(branch_id=None):
                     if balance <= 0:
                         continue
 
-                    if days_overdue <= 7:
-                        severity, emoji = "Gentle Reminder", "🔔"
-                    elif days_overdue <= 30:
-                        severity, emoji = "Follow Up", "⚠️"
-                    elif days_overdue <= 60:
-                        severity, emoji = "URGENT", "🚨"
-                    else:
-                        severity, emoji = "FINAL NOTICE", "⛔"
-
+                    severity, emoji = _severity(days_overdue)
                     customer = str(row.get("customer_name", "Unknown"))
-                    phone = str(row.get("phone", ""))
                     messages.append({
                         "type": "change",
+                        "branch": str(row.get("branch_id", "")),
                         "customer": customer,
-                        "phone": phone,
+                        "phone": str(row.get("phone", "") or ""),
                         "balance": f"${balance:.2f}",
                         "balance_raw": balance,
                         "days_overdue": days_overdue,
                         "severity": severity,
-                        "record_id": str(row.get("id", "")),
+                        "record_id": str(row.get("change_id", "")),
                         "message": (
                             f"{emoji} {severity}: Dear {customer}, "
                             f"you have an uncollected change of ${balance:.2f} "
@@ -240,7 +269,7 @@ def get_overdue_messages(branch_id=None):
 def debt_intelligence_dashboard():
     """Credit Intelligence Dashboard — branch-scoped, backed by Floating Financials."""
     st.title("Credit Intelligence System")
-    st.caption("AI-powered credit risk analysis and debt management — branch-scoped")
+    st.caption("Credit risk analysis and debt management — branch-scoped")
 
     role = st.session_state.get("role", "cashier")
 
@@ -279,21 +308,41 @@ def debt_intelligence_dashboard():
 
     # ---- Load scoped records ----
     credits_df = _safe_records(get_credit_records, branch_id)
-    changes_df = _safe_records(get_change_records, branch_id) if "get_change_records" in globals() \
-        else pd.DataFrame()
+    changes_df = _safe_records(get_change_records, branch_id)
 
-    # Fallback: some floating_financials builds expose changes only via summary
-    if changes_df.empty:
-        try:
-            summary_changes = get_change_summary() or {}
-        except Exception:
-            summary_changes = {}
-    else:
-        summary_changes = {}
-
-    if credits_df.empty and changes_df.empty and not summary_changes:
+    if credits_df.empty and changes_df.empty:
         st.warning(f"No credit or change records found for {branch_label}.")
         return
+
+    credits_df = credits_df.copy()
+    changes_df = changes_df.copy()
+
+    # Normalise numeric columns
+    for col in ["amount", "amount_paid", "balance"]:
+        if col in credits_df.columns:
+            credits_df[col] = _to_float(credits_df[col])
+        elif not credits_df.empty:
+            credits_df[col] = 0.0
+    for col in ["amount", "amount_collected", "balance"]:
+        if col in changes_df.columns:
+            changes_df[col] = _to_float(changes_df[col])
+        elif not changes_df.empty:
+            changes_df[col] = 0.0
+
+    # ---- Live (not written off) slices ----
+    if not credits_df.empty and "status" in credits_df.columns:
+        live_credits = credits_df[
+            credits_df["status"].isin(LIVE_CREDIT_STATUSES) & (credits_df["balance"] > 0)
+        ]
+    else:
+        live_credits = pd.DataFrame()
+
+    if not changes_df.empty and "status" in changes_df.columns:
+        live_changes = changes_df[
+            changes_df["status"].isin(LIVE_CHANGE_STATUSES) & (changes_df["balance"] > 0)
+        ]
+    else:
+        live_changes = pd.DataFrame()
 
     # ==============================
     # KEY METRICS
@@ -301,38 +350,13 @@ def debt_intelligence_dashboard():
     st.subheader("Credit Overview")
     st.caption(f"Branch: **{branch_label}**")
 
-    if not credits_df.empty:
-        if "balance" in credits_df.columns:
-            credits_df["balance"] = _to_float(credits_df["balance"])
-        else:
-            credits_df["balance"] = 0.0
+    total_outstanding = float(live_credits["balance"].sum()) if not live_credits.empty else 0.0
+    total_debtors = len(live_credits)
+    avg_debt = total_outstanding / total_debtors if total_debtors > 0 else 0.0
 
-        if "amount" in credits_df.columns:
-            credits_df["amount"] = _to_float(credits_df["amount"])
-        if "amount_paid" in credits_df.columns:
-            credits_df["amount_paid"] = _to_float(credits_df["amount_paid"])
-
-        open_credits = credits_df[credits_df["balance"] > 0]
-        total_outstanding = float(open_credits["balance"].sum())
-        total_debtors = len(open_credits)
-        avg_debt = total_outstanding / total_debtors if total_debtors > 0 else 0
-    else:
-        total_outstanding = 0.0
-        total_debtors = 0
-        avg_debt = 0.0
-
-    # Changes balance
-    if not changes_df.empty and "balance" in changes_df.columns:
-        changes_df["balance"] = _to_float(changes_df["balance"])
-        open_changes = changes_df[changes_df["balance"] > 0]
-        total_change_balance = float(open_changes["balance"].sum())
-        open_change_count = len(open_changes)
-    elif summary_changes:
-        total_change_balance = float(summary_changes.get("total_balance", 0) or 0)
-        open_change_count = int(summary_changes.get("uncollected_count", 0) or 0)
-    else:
-        total_change_balance = 0.0
-        open_change_count = 0
+    # Change is money we owe TO customers (a liability), not a receivable.
+    total_change_owed = float(live_changes["balance"].sum()) if not live_changes.empty else 0.0
+    open_change_count = len(live_changes)
 
     col1, col2, col3, col4 = st.columns(4)
     with col1:
@@ -342,7 +366,7 @@ def debt_intelligence_dashboard():
     with col3:
         st.metric("Avg Debt / Debtor", f"${avg_debt:.2f}")
     with col4:
-        st.metric("Uncollected Change", f"${total_change_balance:,.2f}")
+        st.metric("Change Owed to Customers", f"${total_change_owed:,.2f}")
         if open_change_count:
             st.caption(f"{open_change_count} open change record(s)")
 
@@ -355,8 +379,6 @@ def debt_intelligence_dashboard():
     st.caption(f"Branch: **{branch_label}**")
 
     overdue_credits = _safe_records(get_overdue_credits, branch_id)
-    overdue_changes = _safe_records(get_overdue_changes, branch_id)
-
     messages = get_overdue_messages(branch_id)
 
     if not messages.empty:
@@ -370,11 +392,11 @@ def debt_intelligence_dashboard():
         }
         for _, msg in messages.iterrows():
             emoji = severity_colors.get(msg["severity"], "📢")
-            record_type = msg.get("type", "credit")
-            prefix = "Credit" if record_type == "credit" else "Change"
+            prefix = "Credit" if msg.get("type", "credit") == "credit" else "Change"
+            branch_tag = f" [{msg['branch']}]" if _is_all_branches(branch_id) and msg.get("branch") else ""
             st.info(
                 f"{emoji} **{msg['customer']}** — {msg['severity']} — "
-                f"{msg['balance']} — {msg['days_overdue']} days overdue ({prefix})"
+                f"{msg['balance']} — {msg['days_overdue']} days overdue ({prefix}){branch_tag}"
             )
 
         csv = messages.to_csv(index=False).encode("utf-8")
@@ -399,70 +421,77 @@ def debt_intelligence_dashboard():
     st.subheader("Recovery Analysis")
     st.caption(f"Branch: **{branch_label}**")
 
-    bad_debt = _safe_records(get_bad_debt_credits, branch_id)
-    written_off = _safe_records(get_written_off_credits, branch_id) \
-        if "get_written_off_credits" in globals() else pd.DataFrame()
+    # get_bad_debt_credits returns BOTH BAD_DEBT and WRITTEN_OFF credits.
+    bad_or_written = _safe_records(get_bad_debt_credits, branch_id)
     written_off_changes = _safe_records(get_written_off_changes, branch_id)
 
     total_bad_debt = 0.0
-    total_written_off = 0.0
+    total_written_off_credits = 0.0
+    total_written_off_changes = 0.0
 
-    if not bad_debt.empty and "amount" in bad_debt.columns and "amount_paid" in bad_debt.columns:
-        bad_debt = bad_debt.copy()
-        bad_debt["amount"] = _to_float(bad_debt["amount"])
-        bad_debt["amount_paid"] = _to_float(bad_debt["amount_paid"])
-        bad_debt["outstanding"] = (bad_debt["amount"] - bad_debt["amount_paid"]).clip(lower=0)
-        total_bad_debt = float(bad_debt["outstanding"].sum())
+    if not bad_or_written.empty and {"amount", "amount_paid", "status"}.issubset(bad_or_written.columns):
+        bw = bad_or_written.copy()
+        bw["amount"] = _to_float(bw["amount"])
+        bw["amount_paid"] = _to_float(bw["amount_paid"])
+        bw["outstanding"] = (bw["amount"] - bw["amount_paid"]).clip(lower=0)
+        total_bad_debt = float(bw.loc[bw["status"] == "BAD_DEBT", "outstanding"].sum())
+        total_written_off_credits = float(bw.loc[bw["status"] == "WRITTEN_OFF", "outstanding"].sum())
 
-    if not written_off.empty and "amount" in written_off.columns:
-        written_off = written_off.copy()
-        written_off["amount"] = _to_float(written_off["amount"])
-        if "amount_paid" in written_off.columns:
-            written_off["amount_paid"] = _to_float(written_off["amount_paid"])
-            written_off["outstanding"] = (
-                written_off["amount"] - written_off["amount_paid"]
-            ).clip(lower=0)
-        else:
-            written_off["outstanding"] = written_off["amount"]
-        total_written_off = float(written_off["outstanding"].sum())
+    if not written_off_changes.empty and {"amount", "amount_collected"}.issubset(written_off_changes.columns):
+        wc = written_off_changes.copy()
+        wc["amount"] = _to_float(wc["amount"])
+        wc["amount_collected"] = _to_float(wc["amount_collected"])
+        total_written_off_changes = float((wc["amount"] - wc["amount_collected"]).clip(lower=0).sum())
 
-    col1, col2, col3 = st.columns(3)
+    # At-risk = money customers owe us that is overdue or already given up on.
+    overdue_credit_balance = 0.0
+    if not overdue_credits.empty and "balance" in overdue_credits.columns:
+        overdue_credit_balance = float(_to_float(overdue_credits["balance"]).sum())
+
+    total_at_risk = overdue_credit_balance + total_bad_debt + total_written_off_credits
+
+    col1, col2, col3, col4 = st.columns(4)
     with col1:
         st.metric("Bad Debt Outstanding", f"${total_bad_debt:,.2f}")
     with col2:
-        st.metric("Written-Off Credits", f"${total_written_off:,.2f}")
+        st.metric("Written-Off Credits", f"${total_written_off_credits:,.2f}")
     with col3:
-        total_at_risk = total_outstanding + total_change_balance
-        st.metric("Total At-Risk Balance", f"${total_at_risk:,.2f}")
+        st.metric("Written-Off Changes", f"${total_written_off_changes:,.2f}")
+    with col4:
+        st.metric("Total At-Risk Credit", f"${total_at_risk:,.2f}")
+    st.caption(
+        "At-risk = overdue credit + bad debt + written-off credit. "
+        "Change owed to customers is a separate liability and is not included."
+    )
 
     st.markdown("---")
 
     # ==============================
-    # TOP DEBTORS
+    # TOP DEBTORS (live credits only)
     # ==============================
-    if not credits_df.empty and "balance" in credits_df.columns:
+    if not live_credits.empty and "customer_name" in live_credits.columns:
         st.subheader("Top Debtors by Outstanding Balance")
         st.caption(f"Branch: **{branch_label}**")
 
-        name_col = "customer_name" if "customer_name" in credits_df.columns else None
-        phone_col = "phone" if "phone" in credits_df.columns else None
+        top = live_credits.nlargest(10, "balance")
+        display_cols = ["customer_name"]
+        if "phone" in top.columns:
+            display_cols.append("phone")
+        display_cols.append("balance")
+        if _is_all_branches(branch_id) and "branch_id" in top.columns:
+            display_cols.append("branch_id")
 
-        if name_col:
-            top = credits_df[credits_df["balance"] > 0].nlargest(10, "balance")
-            display_cols = [name_col, "balance"]
-            if phone_col:
-                display_cols.insert(1, phone_col)
-
-            st.dataframe(
-                top[display_cols],
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "customer_name": "Customer",
-                    "phone": "Phone",
-                    "balance": st.column_config.NumberColumn("Balance", format="$%.2f"),
-                },
-            )
+        st.dataframe(
+            top[display_cols],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "customer_name": "Customer",
+                "phone": "Phone",
+                "branch_id": "Branch",
+                "balance": st.column_config.NumberColumn("Balance", format="$%.2f"),
+            },
+        )
 
         st.markdown("---")
 

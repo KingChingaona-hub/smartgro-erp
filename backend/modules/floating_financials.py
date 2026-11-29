@@ -11,6 +11,10 @@
 #        reason showing what has been recovered so far.
 # ADDED: Block new credit issuance to customers currently in bad debt.
 #        Shows a red banner + live warning on the credit form.
+# ADDED: Gas sale "dummy receipt" - after a successful gas sale a Print button
+#        appears (driven by st.session_state["gas_last_receipt"]). The receipt
+#        is informational only (not validated, no payment/credit/loyalty logic)
+#        and reuses the POS Cleanter print button.
 
 import streamlit as st
 import pandas as pd
@@ -55,6 +59,54 @@ from backend.core.floating_financials import (
 from backend.core.auth import can_access_feature
 from backend.core.theme_manager import apply_page_theme
 from backend.core.db_adapter import load_sales
+
+# Reuse the POS Cleanter thermal-print button and formatting helpers.
+# If you ever hit a circular import, move these three into a shared file
+# (e.g. backend/utils/cleanter.py) and import from there in both modules.
+from backend.modules.pos import (
+    render_thermal_print_button,
+    _format_phone,
+    _friendly_date,
+)
+
+
+# ==============================
+# GAS DUMMY RECEIPT (Cleanter payload)
+# ==============================
+
+def _build_gas_receipt_payload():
+    """
+    Build a Cleanter payload for a gas sale receipt.
+    Dummy / delivery receipt: not validated, no payment or loyalty logic.
+    """
+    info = st.session_state.get("gas_last_receipt")
+    if not info:
+        return {"content": []}
+
+    c = []
+    c.append({"type": "text", "text": "AZIEL INVESTMENTS", "align": "center", "bold": True, "size": "normal"})
+    c.append({"type": "text", "text": "Your Business, Our Priority", "align": "center", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "text", "text": f"Receipt: {info['receipt_no']}", "size": "normal", "bold": True})
+    c.append({"type": "text", "text": f"Date: {info['date']}", "size": "normal"})
+    c.append({"type": "text", "text": f"Customer: {info['customer_name']}", "size": "small"})
+    if info.get("customer_phone"):
+        c.append({"type": "text", "text": f"Phone: {_format_phone(info['customer_phone'])}", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "row", "left": "Gas (KG)", "right": f"{info['kgs']:.2f}", "size": "small"})
+    c.append({"type": "row", "left": "Price per KG", "right": f"${info['price_per_kg']:.2f}", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "row", "left": "TOTAL PAID", "right": f"${info['amount_paid']:.2f}", "bold": True, "size": "normal"})
+    if info.get("description"):
+        c.append({"type": "divider"})
+        c.append({"type": "text", "text": f"Note: {info['description']}", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "text", "text": "Thank you for your purchase!", "align": "center", "size": "small"})
+    c.append({"type": "text", "text": "This is not a tax invoice.", "align": "center", "size": "small"})
+    c.append({"type": "text", "text": "Phone: 071-395-5305", "align": "center", "size": "small"})
+    c.append({"type": "text", "text": "Phone: 077-606-7967", "align": "center", "size": "small"})
+    c.append({"type": "feed", "lines": 1})
+    return {"content": c}
 
 
 # ==============================
@@ -1336,6 +1388,27 @@ def gas_sales_tab():
 
     st.divider()
 
+    # ---------- Receipt panel: shown only after a successful sale ----------
+    last = st.session_state.get("gas_last_receipt")
+    if last:
+        st.success(
+            f"Gas sale recorded: {last['kgs']:.2f} KG for "
+            f"${last['amount_paid']:.2f} ({last['customer_name']})"
+        )
+        st.caption("Dummy receipt for the customer. Not validated, not a tax invoice.")
+        # show_success_return=False: True would reload the whole page after printing
+        render_thermal_print_button(
+            _build_gas_receipt_payload(), show_success_return=False
+        )
+        if st.button(
+            "Done / New Sale",
+            key="gas_receipt_dismiss",
+            use_container_width=True,
+        ):
+            st.session_state.pop("gas_last_receipt", None)
+            st.rerun()
+        st.divider()
+
     with st.form("record_gas_form"):
         st.markdown("### Record Gas Sale")
         st.caption("Enter the amount paid and price per KG to calculate KGs sold")
@@ -1373,7 +1446,21 @@ def gas_sales_tab():
                     description=new_gas_desc,
                 )
                 if success:
-                    st.success(message)
+                    # Store receipt data so the Print button survives the rerun.
+                    st.session_state["gas_last_receipt"] = {
+                        "receipt_no": (
+                            str(gas_sale_id)
+                            if gas_sale_id
+                            else datetime.now().strftime("G-%y%m%d-%H%M")
+                        ),
+                        "date": _friendly_date(),
+                        "customer_name": customer_name or "Walk-in",
+                        "customer_phone": phone,
+                        "kgs": new_gas_amount / new_gas_price,
+                        "price_per_kg": new_gas_price,
+                        "amount_paid": new_gas_amount,
+                        "description": (new_gas_desc or "").strip(),
+                    }
                     st.rerun()
                 else:
                     st.error(message)
