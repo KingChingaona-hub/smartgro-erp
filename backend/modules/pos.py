@@ -1,11 +1,9 @@
 # backend/modules/pos.py
 # UPDATED:
-#   1. Thermal printing via browser-side JavaScript fetch() to Cleanter
-#   2. Cart quantity merging
-#   3. Compact two-column layout
-#   4. No emojis in the UI.
-#   5. Checkout Complete screen (checkout_complete = True) 
-#   6. Fixed receipt phone number to 0782905853 and added Motto
+#   1. Compact thermal receipt layout to save paper.
+#   2. Fixed line items (Name, Qty, Price, Total).
+#   3. Checkout Complete screen (checkout_complete = True).
+#   4. Fixed receipt phone number to 0782905853 and added Motto.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -52,9 +50,8 @@ CLEANTER_HEALTH_URL = "http://localhost:9100/health"
 
 def _cleanter_payload_from_state():
     """
-    Build a Cleanter-compatible receipt payload from the last completed
-    checkout stored in st.session_state. Reads all the `last_*` keys the
-    checkout flow writes.
+    Build a highly compact Cleanter-compatible receipt payload.
+    Fixed to show line items, totals, and save paper.
     """
     cart = st.session_state.get("last_cart", [])
     receipt_no = st.session_state.get("last_receipt_no", "N/A")
@@ -70,84 +67,77 @@ def _cleanter_payload_from_state():
 
     content = []
 
-    # Header
+    # --- HEADER ---
     content.append({
         "type": "text", "text": "AZIEL INVESTMENTS",
-        "align": "center", "bold": True, "size": "large",
+        "align": "center", "bold": True, "size": "normal",
     })
     content.append({
         "type": "text", "text": "Your Business, Our Priority",
-        "align": "center", "bold": True,
-    })
-    content.append({
-        "type": "text", "text": "Smart Business Management... Made Easy!",
-        "align": "center",
+        "align": "center", "size": "small",
     })
     content.append({"type": "divider"})
 
-    # Receipt metadata
-    content.append({"type": "text", "text": f"Receipt: {receipt_no}", "align": "left"})
-    content.append({
-        "type": "text",
-        "text": f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-        "align": "left",
-    })
-    content.append({"type": "text", "text": f"Customer: {customer_name}", "align": "left"})
+    # --- METADATA ---
+    content.append({"type": "text", "text": f"Receipt: {receipt_no}", "size": "small"})
+    content.append({"type": "text", "text": f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}", "size": "small"})
+    content.append({"type": "text", "text": f"Customer: {customer_name}", "size": "small"})
     if customer_phone:
-        content.append({"type": "text", "text": f"Phone: {customer_phone}", "align": "left"})
+        content.append({"type": "text", "text": f"Phone: {customer_phone}", "size": "small"})
     content.append({"type": "divider"})
 
-    # Line items
+    # --- LINE ITEMS (Fixed format) ---
     for item in cart:
-        name = str(item.get("name", "Item"))
+        name = str(item.get("name", "Item"))[:20]
         qty = float(item.get("qty", 1))
         line_total = float(item.get("total", 0))
         price = float(item.get("price", 0))
 
+        # Format Qty cleanly (remove .0 if integer)
         if qty.is_integer():
-            qty_str = f"{int(qty)} x ${price:.2f}"
+            qty_str = f"{int(qty)}"
         else:
-            qty_str = f"{qty:.2f} x ${price:.2f}"
+            qty_str = f"{qty:.2f}"
 
+        # Line 1: Product Name (Left) and Total Price (Right)
         content.append({
             "type": "row",
-            "left": f"{name[:20]}",
+            "left": name,
             "right": f"${line_total:.2f}",
+            "size": "small"
         })
+        
+        # Line 2: Qty x Price (Indented or just small text)
         content.append({
-            "type": "text", "text": f"   {qty_str}",
-            "align": "left", "size": "small",
+            "type": "text",
+            "text": f"  {qty_str} x ${price:.2f}",
+            "size": "small"
         })
 
     content.append({"type": "divider"})
 
-    # Totals
-    content.append({"type": "row", "left": "Subtotal", "right": f"${subtotal:.2f}"})
+    # --- TOTALS ---
+    content.append({"type": "row", "left": "Subtotal", "right": f"${subtotal:.2f}", "size": "small"})
     if discount > 0:
-        content.append({"type": "row", "left": "Discount", "right": f"-${discount:.2f}"})
+        content.append({"type": "row", "left": "Discount", "right": f"-${discount:.2f}", "size": "small"})
     if tax > 0:
-        content.append({"type": "row", "left": "Tax", "right": f"${tax:.2f}"})
-    content.append({"type": "divider"})
-    content.append({
-        "type": "row", "left": "TOTAL", "right": f"${final_total:.2f}",
-        "bold": True, "size": "large",
-    })
+        content.append({"type": "row", "left": "Tax", "right": f"${tax:.2f}", "size": "small"})
+    
+    content.append({"type": "row", "left": "TOTAL", "right": f"${final_total:.2f}", "bold": True, "size": "normal"})
 
-    # Payment
-    content.append({"type": "text", "text": f"Payment: {payment_method}", "align": "left"})
+    # --- PAYMENT ---
+    content.append({"type": "text", "text": f"Payment: {payment_method}", "size": "small"})
     if payment_method == "CASH" and cash_received > 0:
-        content.append({"type": "row", "left": "Cash", "right": f"${cash_received:.2f}"})
-        content.append({"type": "row", "left": "Change", "right": f"${change:.2f}"})
+        content.append({"type": "row", "left": "Cash", "right": f"${cash_received:.2f}", "size": "small"})
+        content.append({"type": "row", "left": "Change", "right": f"${change:.2f}", "size": "small"})
 
-    # Footer (LOCKED TO 0782905853)
+    # --- FOOTER ---
     content.append({"type": "divider"})
-    content.append({"type": "text", "text": "Thank you for shopping with us!", "align": "center"})
-    content.append({"type": "text", "text": "Aziel Investments", "align": "center"})
-    content.append({
-        "type": "text", "text": "0713955305 / 0776067967",
-        "align": "center", "size": "small",
-    })
-    content.append({"type": "feed", "lines": 3})
+    content.append({"type": "text", "text": "Thank you for shopping with us!", "align": "center", "size": "small"})
+    content.append({"type": "text", "text": "0782905853 / 0776067967", "align": "center", "size": "small"})
+    
+    # Reduced feed from 3 lines to 1 to save paper
+    content.append({"type": "feed", "lines": 1})
 
     return {"content": content}
 
