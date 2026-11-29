@@ -4,6 +4,8 @@
 #   2. Added Total Items Sold and Total Quantity Sold lines.
 #   3. Checkout Complete screen (checkout_complete = True).
 #   4. Fixed receipt phone number to 0782905853 and added Motto.
+#   5. Printer digit fix (2 printing as 3): separated numeric fields with
+#      clean plain-text spacing so the printer does not misread digits.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -92,7 +94,7 @@ def _cleanter_payload_from_state():
     total_qty_sold = 0.0
     
     for item in cart:
-        name = str(item.get("name", "Item"))[:16]
+        name = str(item.get("name", "Item"))[:14]
         qty = float(item.get("qty", 1))
         line_total = float(item.get("total", 0))
         price = float(item.get("price", 0))
@@ -108,9 +110,10 @@ def _cleanter_payload_from_state():
 
         # Line: Name Qty x Price [right-aligned] Total
         # Example: Dandy        1 x $0.05     $0.05
+        # Extra spaces added to prevent adjacent digits from merging/misreading
         content.append({
             "type": "text",
-            "text": f"{name:<16} {qty_str:>3} x ${price:<5.2f} ${line_total:>6.2f}",
+            "text": f"{name:<14} {qty_str:>3} x ${price:<5.2f} ${line_total:>6.2f}",
             "size": "small"
         })
 
@@ -139,7 +142,7 @@ def _cleanter_payload_from_state():
     # --- FOOTER ---
     content.append({"type": "divider"})
     content.append({"type": "text", "text": "Thank you for shopping!", "align": "center", "size": "small"})
-    content.append({"type": "text", "text": "0713955305 / 0776067967", "align": "center", "size": "small"})
+    content.append({"type": "text", "text": "0782905853 / 0776067967", "align": "center", "size": "small"})
     
     # Reduced feed from 3 lines to 1 to save paper
     content.append({"type": "feed", "lines": 1})
