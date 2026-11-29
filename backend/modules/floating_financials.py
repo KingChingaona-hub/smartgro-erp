@@ -109,6 +109,39 @@ def _build_gas_receipt_payload():
     return {"content": c}
 
 
+def _build_credit_payment_receipt_payload():
+    """Build the Cleanter thermal receipt for the most recently recorded credit repayment."""
+    info = st.session_state.get("credit_last_receipt")
+    if not info:
+        return {"content": []}
+
+    c = []
+    c.append({"type": "text", "text": "AZIEL INVESTMENTS", "align": "center", "bold": True, "size": "normal"})
+    c.append({"type": "text", "text": "Your Business, Our Priority", "align": "center", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "text", "text": "CREDIT REPAYMENT RECEIPT", "align": "center", "bold": True, "size": "normal"})
+    c.append({"type": "text", "text": f"Receipt: {info['receipt_no']}", "size": "small"})
+    c.append({"type": "text", "text": f"Date: {info['date']}", "size": "small"})
+    c.append({"type": "text", "text": f"Customer: {info['customer_name']}", "size": "small"})
+    if info.get("customer_phone"):
+        c.append({"type": "text", "text": f"Phone: {_format_phone(info['customer_phone'])}", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "text", "text": f"Credit Ref: {info['credit_id']}", "size": "small"})
+    if info.get("description"):
+        c.append({"type": "text", "text": f"Description: {info['description']}", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "row", "left": "Original Credit", "right": f"${info['original_amount']:.2f}", "size": "small"})
+    c.append({"type": "row", "left": "Amount Repaid", "right": f"${info['payment_amount']:.2f}", "size": "normal", "bold": True})
+    c.append({"type": "row", "left": "Total Paid", "right": f"${info['total_paid']:.2f}", "size": "small"})
+    c.append({"type": "row", "left": "Remaining Balance", "right": f"${info['remaining_balance']:.2f}", "size": "small"})
+    c.append({"type": "text", "text": f"Payment Method: {info['payment_method']}", "size": "small"})
+    c.append({"type": "divider"})
+    c.append({"type": "text", "text": "Thank you. Payment received.", "align": "center", "size": "small"})
+    c.append({"type": "text", "text": "AZIEL INVESTMENTS", "align": "center", "size": "small"})
+    c.append({"type": "feed", "lines": 1})
+    return {"content": c}
+
+
 # ==============================
 # CUSTOMER AUTOCOMPLETE HELPERS
 # ==============================
@@ -764,6 +797,29 @@ def credit_management_tab():
     with col5:
         st.metric("Bad Debts", f"{summary.get('bad_debt_count', 0)}")
 
+    # Keep the receipt separate from the active-credit list. This is important:
+    # after a full repayment the credit is no longer ACTIVE, but its receipt
+    # must remain available for printing until the user dismisses it.
+    last_credit_receipt = st.session_state.get("credit_last_receipt")
+    if last_credit_receipt:
+        st.success(
+            f"Repayment recorded for {last_credit_receipt['customer_name']}: "
+            f"${last_credit_receipt['payment_amount']:.2f}. "
+            f"Remaining balance: ${last_credit_receipt['remaining_balance']:.2f}."
+        )
+        st.caption("Print the customer's repayment receipt below.")
+        render_thermal_print_button(
+            _build_credit_payment_receipt_payload(), show_success_return=False
+        )
+        if st.button(
+            "Done / Close Receipt",
+            key="credit_receipt_dismiss",
+            use_container_width=True,
+        ):
+            st.session_state.pop("credit_last_receipt", None)
+            st.rerun()
+        st.divider()
+
     # ---------------- Bad-debt customer block banner ----------------
     if not bad_debt_customers_df.empty:
         blocked_names = sorted(
@@ -1264,7 +1320,28 @@ def credit_management_tab():
                             payment_method=payment_method,
                         )
                         if success:
-                            st.success(message)
+                            payment_time = datetime.now()
+                            previous_paid = float(selected_row.get("amount_paid", 0) or 0)
+                            original_amount = float(selected_row.get("amount", balance) or balance)
+                            remaining_balance = max(float(balance) - float(payment_amount), 0.0)
+                            customer_phone = str(selected_row.get("phone", "") or "").strip()
+
+                            # Save receipt details before rerunning so the print
+                            # button remains visible even when this payment
+                            # changes the credit status to PAID.
+                            st.session_state["credit_last_receipt"] = {
+                                "receipt_no": f"CR-{payment_time.strftime('%Y%m%d-%H%M%S')}",
+                                "date": payment_time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "customer_name": str(selected_row.get("customer_name", "Customer")),
+                                "customer_phone": customer_phone,
+                                "credit_id": str(credit_id),
+                                "description": str(description or ""),
+                                "original_amount": original_amount,
+                                "payment_amount": float(payment_amount),
+                                "total_paid": min(previous_paid + float(payment_amount), original_amount),
+                                "remaining_balance": remaining_balance,
+                                "payment_method": str(payment_method),
+                            }
                             st.rerun()
                         else:
                             st.error(message)

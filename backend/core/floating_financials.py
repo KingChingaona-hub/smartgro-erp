@@ -282,6 +282,8 @@ def init_floating_tables():
                     amount DECIMAL(15,2) NOT NULL,
                     balance_before DECIMAL(15,2),
                     balance_after DECIMAL(15,2),
+                    total_paid_after DECIMAL(15,2),
+                    original_amount DECIMAL(15,2),
                     payment_method VARCHAR(50),
                     note TEXT,
                     paid_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -289,6 +291,17 @@ def init_floating_tables():
             """)
             logger.info("Created floating_credit_payments table")
         else:
+            # Persist receipt snapshots so later credit edits do not alter old receipts.
+            for col_name, col_type in [
+                ("total_paid_after", "DECIMAL(15,2)"),
+                ("original_amount", "DECIMAL(15,2)"),
+            ]:
+                if not _column_exists(cur, "floating_credit_payments", col_name):
+                    _try_sql(
+                        cur,
+                        f"ALTER TABLE floating_credit_payments ADD COLUMN {col_name} {col_type}",
+                        label=f"add column {col_name} to floating_credit_payments",
+                    )
             # Ensure existing foreign key uses ON DELETE CASCADE
             _try_sql(cur, """
                 ALTER TABLE floating_credit_payments
@@ -1486,7 +1499,22 @@ def create_credit_record(customer_name, amount, credit_type="WORKMATE_LOAN", des
         _safe_close(cur, conn)
 
 
-def record_credit_payment(credit_id, amount, payment_note="", payment_method="CASH"):
+def record_credit_payment(
+    credit_id,
+    amount,
+    payment_note="",
+    payment_method="CASH",
+    return_details=False,
+):
+    """Record a normal credit repayment.
+
+    Backward compatibility:
+        The default return remains (success, message), exactly as before.
+
+    Receipt support:
+        Pass return_details=True to receive (success, message, details), where
+        details contains the actual persisted payment ID and database values.
+    """
     valid, amount_clean, msg = validate_amount(amount)
     if not valid:
         return False, f"Invalid amount: {msg}"
@@ -1503,14 +1531,22 @@ def record_credit_payment(credit_id, amount, payment_note="", payment_method="CA
         cur = conn.cursor()
 
         cur.execute("""
-            SELECT status, balance, amount_paid FROM floating_credits WHERE credit_id = %s
+            SELECT
+                status, balance, amount_paid, amount, customer_name,
+                phone, description, credit_type
+            FROM floating_credits
+            WHERE credit_id = %s
+            FOR UPDATE
         """, (credit_id,))
         record = cur.fetchone()
 
         if not record:
             return False, "Credit record not found"
 
-        status, current_balance, current_paid = record
+        (
+            status, current_balance, current_paid, original_amount,
+            customer_name, customer_phone, credit_description, credit_type
+        ) = record
 
         if status == "PAID":
             return False, "This credit has already been fully paid"
@@ -1542,20 +1578,44 @@ def record_credit_payment(credit_id, amount, payment_note="", payment_method="CA
         """, (new_paid, new_balance, status, now, credit_id))
 
         payment_id = f"PAY-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+        saved_note = payment_note or "Credit payment"
         cur.execute("""
             INSERT INTO floating_credit_payments (
                 payment_id, credit_id, amount, balance_before,
-                balance_after, payment_method, note, paid_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                balance_after, total_paid_after, original_amount,
+                payment_method, note, paid_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             payment_id, credit_id, amount_clean,
-            current_balance, new_balance,
-            payment_method, payment_note or "Credit payment", now
+            current_balance, new_balance, new_paid, original_amount,
+            payment_method, saved_note, now
         ))
 
         conn.commit()
         _clear_floating_cache()
-        return True, f"Payment of {amount_clean:.2f} recorded. Remaining: {new_balance:.2f}"
+
+        message = f"Payment of {amount_clean:.2f} recorded. Remaining: {new_balance:.2f}"
+        if return_details:
+            details = {
+                "payment_id": payment_id,
+                "credit_id": credit_id,
+                "customer_name": customer_name or "",
+                "phone": customer_phone or "",
+                "description": credit_description or "",
+                "credit_type": credit_type or "",
+                "original_amount": float(original_amount or 0),
+                "payment_amount": float(amount_clean),
+                "total_paid": float(new_paid),
+                "balance_before": float(current_balance),
+                "balance_after": float(new_balance),
+                "payment_method": payment_method or "CASH",
+                "note": saved_note,
+                "paid_at": now,
+                "status": status,
+            }
+            return True, message, details
+
+        return True, message
 
     except Exception as e:
         logger.error(f"Error recording credit payment: {e}")
@@ -1564,6 +1624,78 @@ def record_credit_payment(credit_id, amount, payment_note="", payment_method="CA
     finally:
         _safe_close(cur, conn)
 
+
+
+def get_credit_payment_receipt_data(payment_id):
+    """Retrieve the persisted details for a credit payment receipt.
+
+    Returns a dictionary for the supplied payment ID, or None when it cannot
+    be found. This reads the payment ledger rather than reconstructing values
+    from the current credit balance, which may have changed since payment.
+    """
+    if not payment_id:
+        return None
+
+    conn = None
+    cur = None
+    try:
+        conn = get_db_connection()
+        if conn is None:
+            logger.error("Database connection failed while retrieving payment receipt")
+            return None
+
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT
+                p.payment_id,
+                p.credit_id,
+                c.customer_name,
+                c.phone,
+                c.description,
+                c.credit_type,
+                p.original_amount,
+                p.amount AS payment_amount,
+                p.total_paid_after,
+                p.balance_before,
+                p.balance_after,
+                p.payment_method,
+                p.note,
+                p.paid_at,
+                c.status
+            FROM floating_credit_payments p
+            LEFT JOIN floating_credits c ON c.credit_id = p.credit_id
+            WHERE p.payment_id = %s
+            LIMIT 1
+        """, (payment_id,))
+        row = cur.fetchone()
+        if not row:
+            return None
+
+        columns = [
+            "payment_id", "credit_id", "customer_name", "phone",
+            "description", "credit_type", "original_amount",
+            "payment_amount", "total_paid", "balance_before",
+            "balance_after", "payment_method", "note", "paid_at", "status"
+        ]
+        result = dict(zip(columns, row))
+        for key in (
+            "original_amount", "payment_amount", "total_paid",
+            "balance_before", "balance_after"
+        ):
+            result[key] = float(result[key] or 0)
+        result["customer_name"] = result.get("customer_name") or ""
+        result["phone"] = result.get("phone") or ""
+        result["description"] = result.get("description") or ""
+        result["credit_type"] = result.get("credit_type") or ""
+        result["payment_method"] = result.get("payment_method") or "CASH"
+        result["note"] = result.get("note") or ""
+        return result
+
+    except Exception as e:
+        logger.error(f"Error retrieving credit payment receipt {payment_id}: {e}")
+        return None
+    finally:
+        _safe_close(cur, conn)
 
 def get_credit_records(branch_id=None, status=None, credit_type=None, date_from=None, date_to=None, customer_name=None):
     if branch_id is None:
@@ -2072,7 +2204,7 @@ __all__ = [
     'get_change_records', 'get_change_summary', 'get_overdue_changes', 'get_written_off_changes',
     'CHANGE_STATUSES',
     'get_change_records_for_table',
-    'create_credit_record', 'record_credit_payment', 'write_off_credit', 'recover_bad_debt_credit',
+    'create_credit_record', 'record_credit_payment', 'get_credit_payment_receipt_data', 'write_off_credit', 'recover_bad_debt_credit',
     'get_credit_records', 'get_credit_summary', 'get_overdue_credits', 'get_bad_debt_credits',
     'get_credit_records_for_table',
     'CREDIT_TYPES', 'CREDIT_STATUSES',
