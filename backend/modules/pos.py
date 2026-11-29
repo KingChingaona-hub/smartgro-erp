@@ -6,7 +6,8 @@
 #   4. Date printed as "2026 Nov 29 18:34" (month name = no 2/3 confusion).
 #   5. Short receipt number format: R-YYMMDD-HHMM (e.g. R-261129-1834).
 #   6. Date and receipt printed at size "normal" (larger, clearer).
-#   7. No emojis.
+#   7. Phone numbers grouped with hyphens (078-290-5853) so 2 vs 3 reads cleanly.
+#   8. No emojis.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -51,25 +52,30 @@ CLEANTER_PRINT_URL = "http://localhost:9100/print"
 CLEANTER_HEALTH_URL = "http://localhost:9100/health"
 
 
-# ---------- HELPERS FOR DATE & RECEIPT NUMBER ----------
+# ---------- HELPERS FOR DATE, RECEIPT NUMBER, PHONE ----------
 
 def _friendly_date():
-    """
-    Human-friendly date string with month name to prevent digit confusion
-    (e.g. '2026 Nov 29 18:34' instead of '2026-11-29 18:34').
-    """
-    now = datetime.now()
-    return now.strftime("%Y %b %d %H:%M")   # e.g. 2026 Nov 29 18:34
+    """Date with month name to prevent digit confusion."""
+    return datetime.now().strftime("%Y %b %d %H:%M")   # e.g. 2026 Nov 29 18:34
 
 
 def _short_receipt_number():
+    """Short receipt number: R-YYMMDD-HHMM (e.g. R-261129-1834)."""
+    return datetime.now().strftime("R-%y%m%d-%H%M")
+
+
+def _format_phone(raw):
     """
-    Short receipt number that the printer can print clearly.
-    Format: R-YYMMDD-HHMM  ->  R-261129-1834
-    Avoids the 2-vs-3 confusion by limiting digit groups.
+    Group a Zimbabwe phone number with hyphens so digits don't blur
+    together on thermal paper (0782905853 -> 078-290-5853).
+    Falls back to returning the original if the input isn't 10 digits.
     """
-    now = datetime.now()
-    return now.strftime("R-%y%m%d-%H%M")    # e.g. R-261129-1834
+    if not raw:
+        return ""
+    digits = "".join(ch for ch in str(raw) if ch.isdigit())
+    if len(digits) == 10:
+        return f"{digits[0:3]}-{digits[3:6]}-{digits[6:10]}"
+    return str(raw)
 
 
 def _cleanter_payload_from_state():
@@ -77,8 +83,8 @@ def _cleanter_payload_from_state():
     Build a Cleanter-compatible receipt payload.
 
     Line items: Name (left) | Qty x Price (middle) | Line Total (far right).
-    Also prints Total Items Sold and Total Quantity Sold.
-    Date and receipt number use larger font + non-confusable formats.
+    Date, receipt, and phone numbers use grouped/labelled formats so the
+    thermal printer cannot confuse digits like 2 and 3.
     """
     cart = st.session_state.get("last_cart", [])
     receipt_no = st.session_state.get("last_receipt_no", "N/A")
@@ -105,7 +111,7 @@ def _cleanter_payload_from_state():
     })
     content.append({"type": "divider"})
 
-    # --- METADATA (date & receipt in larger, non-ambiguous format) ---
+    # --- METADATA ---
     content.append({
         "type": "text",
         "text": f"Receipt: {receipt_no}",
@@ -125,12 +131,12 @@ def _cleanter_payload_from_state():
     if customer_phone:
         content.append({
             "type": "text",
-            "text": f"Phone: {customer_phone}",
+            "text": f"Phone: {_format_phone(customer_phone)}",
             "size": "small",
         })
     content.append({"type": "divider"})
 
-    # --- LINE ITEMS (one row per item) ---
+    # --- LINE ITEMS ---
     total_lines = 0
     total_qty_sold = 0.0
 
@@ -185,7 +191,8 @@ def _cleanter_payload_from_state():
     # --- FOOTER ---
     content.append({"type": "divider"})
     content.append({"type": "text", "text": "Thank you for shopping!", "align": "center", "size": "small"})
-    content.append({"type": "text", "text": "0782905853 / 0776067967", "align": "center", "size": "small"})
+    content.append({"type": "text", "text": "Phone: 078-290-5853", "align": "center", "size": "small"})
+    content.append({"type": "text", "text": "Phone: 077-606-7967", "align": "center", "size": "small"})
     content.append({"type": "feed", "lines": 1})
 
     return {"content": content}
@@ -1114,7 +1121,6 @@ def pos_page():
                         _drop_product_cache()
                         st.stop()
 
-                    # ---- Short, clear receipt number ----
                     receipt_no = _short_receipt_number()
                     st.session_state.receipt_no = receipt_no
 
