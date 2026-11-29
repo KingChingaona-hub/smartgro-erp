@@ -87,7 +87,7 @@ def _cleanter_payload_from_state():
         content.append({"type": "text", "text": f"Phone: {customer_phone}", "size": "small"})
     content.append({"type": "divider"})
 
-    # --- LINE ITEMS (One Row per item) ---
+    # --- LINE ITEMS (One Row per item with spacing) ---
     total_lines = 0
     total_qty_sold = 0.0
     
@@ -106,11 +106,11 @@ def _cleanter_payload_from_state():
         else:
             qty_str = f"{qty:.2f}"
 
-        # Single Line: Name Qty x Price Total
-        # Example: Dandy 2x $0.05 $0.10
+        # Single Line with Spacing
+        # Example: Dandy               2 x $0.05  $0.10
         content.append({
             "type": "text",
-            "text": f"{name} {qty_str}x ${price:.2f} ${line_total:.2f}",
+            "text": f"{name:<16} {qty_str:>3} x ${price:<5.2f} ${line_total:>6.2f}",
             "size": "small"
         })
 
@@ -138,7 +138,7 @@ def _cleanter_payload_from_state():
 
     # --- FOOTER ---
     content.append({"type": "divider"})
-    content.append({"type": "text", "text": "Thank you for shopping with us!", "align": "center", "size": "small"})
+    content.append({"type": "text", "text": "Thank you for shopping!", "align": "center", "size": "small"})
     content.append({"type": "text", "text": "0782905853 / 0776067967", "align": "center", "size": "small"})
     
     # Reduced feed from 3 lines to 1 to save paper
