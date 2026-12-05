@@ -7,7 +7,9 @@
 #   5. Short receipt number format: R-YYMMDD-HHMM (e.g. R-261129-1834).
 #   6. Date and receipt printed at size "normal" (larger, clearer).
 #   7. Phone numbers grouped with hyphens (078-290-5853) so 2 vs 3 reads cleanly.
-#   8. No emojis.
+#   8. Line items and numeric rows now printed at size "normal" so the printer
+#      cannot confuse 2 with 3; totals sit flush against the right edge.
+#   9. No emojis.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -82,9 +84,9 @@ def _cleanter_payload_from_state():
     """
     Build a Cleanter-compatible receipt payload.
 
-    Line items: Name (left) | Qty x Price (middle) | Line Total (far right).
-    Date, receipt, and phone numbers use grouped/labelled formats so the
-    thermal printer cannot confuse digits like 2 and 3.
+    Line items are one row per product at size "normal" so the printer
+    cannot blur 2 into 3. Numeric columns are widened so line totals sit
+    flush against the right edge of the 32-char thermal line.
     """
     cart = st.session_state.get("last_cart", [])
     receipt_no = st.session_state.get("last_receipt_no", "N/A")
@@ -137,6 +139,8 @@ def _cleanter_payload_from_state():
     content.append({"type": "divider"})
 
     # --- LINE ITEMS ---
+    # One row per product at size "normal" (prevents 2 -> 3 misreads).
+    # Column budget (32 chars): name 14 + qty 3 + " x " 3 + price 5 + total 7
     total_lines = 0
     total_qty_sold = 0.0
 
@@ -155,7 +159,7 @@ def _cleanter_payload_from_state():
             qty_str = f"{qty:.2f}"
 
         line_text = (
-            f"{name:<14} "
+            f"{name:<14}"
             f"{qty_str:>3}"
             f" x "
             f"{price:<5.2f}"
@@ -165,34 +169,69 @@ def _cleanter_payload_from_state():
         content.append({
             "type": "text",
             "text": line_text,
-            "size": "small",
+            "size": "normal",
         })
 
     content.append({"type": "divider"})
 
-    # --- TOTALS ---
-    content.append({"type": "row", "left": "Subtotal", "right": f"${subtotal:.2f}", "size": "small"})
-    content.append({"type": "row", "left": "Items Sold", "right": f"{int(total_lines)}", "size": "small"})
-    content.append({"type": "row", "left": "Total Qty", "right": f"{total_qty_sold:.2f}", "size": "small"})
+    # --- TOTALS (size "normal" so digits are unambiguous) ---
+    content.append({
+        "type": "row", "left": "Subtotal",
+        "right": f"${subtotal:.2f}", "size": "normal",
+    })
+    content.append({
+        "type": "row", "left": "Items Sold",
+        "right": f"{int(total_lines)}", "size": "normal",
+    })
+    content.append({
+        "type": "row", "left": "Total Qty",
+        "right": f"{total_qty_sold:.2f}", "size": "normal",
+    })
 
     if discount > 0:
-        content.append({"type": "row", "left": "Discount", "right": f"-${discount:.2f}", "size": "small"})
+        content.append({
+            "type": "row", "left": "Discount",
+            "right": f"-${discount:.2f}", "size": "normal",
+        })
     if tax > 0:
-        content.append({"type": "row", "left": "Tax", "right": f"${tax:.2f}", "size": "small"})
+        content.append({
+            "type": "row", "left": "Tax",
+            "right": f"${tax:.2f}", "size": "normal",
+        })
 
-    content.append({"type": "row", "left": "TOTAL", "right": f"${final_total:.2f}", "bold": True, "size": "normal"})
+    content.append({
+        "type": "row", "left": "TOTAL",
+        "right": f"${final_total:.2f}", "bold": True, "size": "normal",
+    })
 
     # --- PAYMENT ---
-    content.append({"type": "text", "text": f"Payment: {payment_method}", "size": "small"})
+    content.append({
+        "type": "text", "text": f"Payment: {payment_method}", "size": "normal",
+    })
     if payment_method == "CASH" and cash_received > 0:
-        content.append({"type": "row", "left": "Cash", "right": f"${cash_received:.2f}", "size": "small"})
-        content.append({"type": "row", "left": "Change", "right": f"${change:.2f}", "size": "small"})
+        content.append({
+            "type": "row", "left": "Cash",
+            "right": f"${cash_received:.2f}", "size": "normal",
+        })
+        content.append({
+            "type": "row", "left": "Change",
+            "right": f"${change:.2f}", "size": "normal",
+        })
 
     # --- FOOTER ---
     content.append({"type": "divider"})
-    content.append({"type": "text", "text": "Thank you for shopping!", "align": "center", "size": "small"})
-    content.append({"type": "text", "text": "Phone: 071-395-5305", "align": "center", "size": "small"})
-    content.append({"type": "text", "text": "Phone: 077-606-7967", "align": "center", "size": "small"})
+    content.append({
+        "type": "text", "text": "Thank you for shopping!",
+        "align": "center", "size": "small",
+    })
+    content.append({
+        "type": "text", "text": "Phone: 071-395-5305",
+        "align": "center", "size": "small",
+    })
+    content.append({
+        "type": "text", "text": "Phone: 077-606-7967",
+        "align": "center", "size": "small",
+    })
     content.append({"type": "feed", "lines": 1})
 
     return {"content": content}
