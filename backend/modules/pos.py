@@ -11,7 +11,10 @@
 #      cannot confuse 2 with 3; totals sit flush against the right edge.
 #   9. FIXED: Changed all "row" types to "text" so subtotal, totals, and change
 #      sit on the same line as the label, exactly like the products.
-#  10. No emojis.
+#  10. FIXED: Removed name-matching for decimal products. System now accepts
+#      any decimal typed by the user. Amount mode calculates exact fractional
+#      quantities and deducts them from stock.
+#  11. No emojis.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -658,18 +661,11 @@ def update_cart_quantity(index, new_qty):
 
 
 def supports_decimal_quantity(product_name, category=""):
-    if not product_name:
-        return False
-    name_lower = product_name.lower()
-    category_lower = str(category).lower()
-    decimal_products = [
-        "gas", "kg", "bread", "loaf", "flour", "sugar", "rice",
-        "maize meal", "cooking oil", "milk", "liquid", "weight",
-    ]
-    for keyword in decimal_products:
-        if keyword in name_lower or keyword in category_lower:
-            return True
-    return False
+    """
+    Always return True to allow the user to enter decimals
+    (e.g., 0.5 bread, 1.2 kg) regardless of the product name.
+    """
+    return True
 
 
 # ==============================
@@ -909,8 +905,9 @@ def pos_page():
                         final_qty = quick_qty / price_per_unit
                     else:
                         final_qty = 0
-                if not is_decimal:
-                    final_qty = int(final_qty) if final_qty > 0 else 0
+                # Since is_decimal is always True, we no longer force int() 
+                if final_qty <= 0:
+                    final_qty = 0
 
                 if st.button(
                     "Add to Cart", key="add_to_cart_btn",
@@ -929,10 +926,10 @@ def pos_page():
                         if exceeded:
                             st.toast(f"Stock limit reached ({float(product['stock']):.2f})")
                         elif added_new:
-                            qty_text = f"{final_qty:.2f}" if is_decimal else f"{int(final_qty)}"
+                            qty_text = f"{final_qty:.2f}"
                             st.toast(f"Added {product['name']} x{qty_text}")
                         else:
-                            qty_text = f"{new_qty:.2f}" if is_decimal else f"{int(new_qty)}"
+                            qty_text = f"{new_qty:.2f}"
                             st.toast(f"Updated {product['name']} to qty {qty_text}")
 
         st.markdown("---")
