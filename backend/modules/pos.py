@@ -9,7 +9,9 @@
 #   7. Phone numbers grouped with hyphens (078-290-5853) so 2 vs 3 reads cleanly.
 #   8. Line items and numeric rows now printed at size "normal" so the printer
 #      cannot confuse 2 with 3; totals sit flush against the right edge.
-#   9. No emojis.
+#   9. FIXED: Changed all "row" types to "text" so subtotal, totals, and change
+#      sit on the same line as the label, exactly like the products.
+#  10. No emojis.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -174,34 +176,41 @@ def _cleanter_payload_from_state():
 
     content.append({"type": "divider"})
 
-    # --- TOTALS (size "normal" so digits are unambiguous) ---
+    # --- TOTALS (Using "text" to force single-line alignment) ---
     content.append({
-        "type": "row", "left": "Subtotal",
-        "right": f"${subtotal:.2f}", "size": "normal",
+        "type": "text", 
+        "text": f"{'Subtotal':<22}{f'${subtotal:.2f}':>10}", 
+        "size": "normal"
     })
     content.append({
-        "type": "row", "left": "Items Sold",
-        "right": f"{int(total_lines)}", "size": "normal",
+        "type": "text", 
+        "text": f"{'Items Sold':<22}{f'{int(total_lines)}':>10}", 
+        "size": "normal"
     })
     content.append({
-        "type": "row", "left": "Total Qty",
-        "right": f"{total_qty_sold:.2f}", "size": "normal",
+        "type": "text", 
+        "text": f"{'Total Qty':<22}{f'{total_qty_sold:.2f}':>10}", 
+        "size": "normal"
     })
 
     if discount > 0:
         content.append({
-            "type": "row", "left": "Discount",
-            "right": f"-${discount:.2f}", "size": "normal",
+            "type": "text", 
+            "text": f"{'Discount':<22}{f'-${discount:.2f}':>10}", 
+            "size": "normal"
         })
     if tax > 0:
         content.append({
-            "type": "row", "left": "Tax",
-            "right": f"${tax:.2f}", "size": "normal",
+            "type": "text", 
+            "text": f"{'Tax':<22}{f'${tax:.2f}':>10}", 
+            "size": "normal"
         })
 
     content.append({
-        "type": "row", "left": "TOTAL",
-        "right": f"${final_total:.2f}", "bold": True, "size": "normal",
+        "type": "text", 
+        "text": f"{'TOTAL':<22}{f'${final_total:.2f}':>10}", 
+        "bold": True, 
+        "size": "normal"
     })
 
     # --- PAYMENT ---
@@ -210,12 +219,14 @@ def _cleanter_payload_from_state():
     })
     if payment_method == "CASH" and cash_received > 0:
         content.append({
-            "type": "row", "left": "Cash",
-            "right": f"${cash_received:.2f}", "size": "normal",
+            "type": "text", 
+            "text": f"{'Cash':<22}{f'${cash_received:.2f}':>10}", 
+            "size": "normal"
         })
         content.append({
-            "type": "row", "left": "Change",
-            "right": f"${change:.2f}", "size": "normal",
+            "type": "text", 
+            "text": f"{'Change':<22}{f'${change:.2f}':>10}", 
+            "size": "normal"
         })
 
     # --- FOOTER ---
