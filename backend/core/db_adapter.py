@@ -4678,7 +4678,23 @@ def init_users():
 # ==============================
 # BATCH CHECKOUT
 # ==============================
+# ==============================
+# BATCH CHECKOUT
+# ==============================
 def process_checkout_batch(branch_id, checkout_data):
+    """
+    Process a full POS checkout in one transaction:
+      1. Deduct stock from products (supports decimal quantities)
+      2. Insert each line into sales (supports decimal quantities)
+      3. Write to cash_register (CASH_SALE or CREDIT_SALE)
+      4. If CREDIT: create or MERGE into debtors
+         - If customer has an existing unpaid debt, add amount to it
+           and append the new description to the existing description.
+      5. Update customers stats
+      6. Award loyalty points (non-credit sales only)
+
+    Returns (success: bool, message: str)
+    """
     try:
         with get_db_cursor() as (cur, conn):
             if cur is None or conn is None:
@@ -4686,13 +4702,16 @@ def process_checkout_batch(branch_id, checkout_data):
 
             cart = checkout_data.get("cart", [])
             receipt_no = checkout_data.get("receipt_no", "")
-            payment_method = checkout_data.get("payment_method", "CASH")
-            customer_name = checkout_data.get("customer_name", "Walk-in")
-            customer_phone = checkout_data.get("customer_phone", "")
-            final_total = float(checkout_data.get("final_total", 0))
-            shift_id = checkout_data.get("shift_id", "")
+            payment_method = (checkout_data.get("payment_method") or "CASH").upper()
+            customer_name = (checkout_data.get("customer_name") or "Walk-in").strip()
+            customer_phone = (checkout_data.get("customer_phone") or "").strip()
+            final_total = float(checkout_data.get("final_total", 0) or 0)
+            shift_id = checkout_data.get("shift_id", "") or ""
             cashier = checkout_data.get("cashier", "system")
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            now_dt = datetime.now()
+            now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            now_iso = now_dt.strftime("%Y-%m-%d")
 
             if not cart:
                 return False, "Cart is empty"
@@ -4700,111 +4719,309 @@ def process_checkout_batch(branch_id, checkout_data):
             if not receipt_no:
                 return False, "No receipt number"
 
+            # ---------- Build description from cart items ----------
+            item_strings = []
+            for it in cart:
+                qty = float(it.get("qty", 0) or 0)
+                name = str(it.get("name", "Item"))
+                if qty.is_integer():
+                    item_strings.append(f"{int(qty)}x {name}")
+                else:
+                    item_strings.append(f"{qty:.2f}x {name}")
+            items_description = ", ".join(item_strings)
+            if len(items_description) > 200:
+                items_description = items_description[:197] + "..."
+            debt_description = f"POS Credit Sale {receipt_no}: {items_description}"
+
+            # ---------- 1. Deduct stock (decimal-safe) ----------
             for item in cart:
-                cur.execute("""
-                    UPDATE products 
-                    SET stock = stock - %s 
+                barcode = str(item.get("barcode", "")).strip()
+                qty = float(item.get("qty", 0) or 0)
+                if not barcode or qty <= 0:
+                    continue
+                cur.execute(
+                    """
+                    UPDATE products
+                    SET stock = stock - %s
                     WHERE branch_id = %s AND barcode = %s
-                """, (item["qty"], branch_id, item["barcode"]))
+                    """,
+                    (qty, branch_id, barcode),
+                )
 
+            # ---------- 2. Insert sales rows (decimal-safe) ----------
             for item in cart:
-                selling_total = float(item["price"]) * int(item["qty"])
-                cost_total = float(item.get("cost", 0)) * int(item["qty"])
-                profit = selling_total - cost_total
+                barcode = str(item.get("barcode", "")).strip()
+                name = str(item.get("name", "Item"))
+                qty = float(item.get("qty", 0) or 0)
+                price = float(item.get("price", 0) or 0)
+                cost = float(item.get("cost", 0) or 0)
+                line_total = float(item.get("total", 0) or 0)
+                profit = (price - cost) * qty
 
-                cur.execute("""
-                    INSERT INTO sales (branch_id, sale_date, receipt_no, barcode, product_name, 
-                        items, total, profit, payment_method, customer_name, customer_phone, 
-                        final_total, shift_id, cashier)
+                cur.execute(
+                    """
+                    INSERT INTO sales (
+                        branch_id, sale_date, receipt_no, barcode, product_name,
+                        items, total, profit, payment_method, customer_name,
+                        customer_phone, final_total, shift_id, cashier
+                    )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """, (branch_id, now, receipt_no, str(item["barcode"]),
-                      str(item["name"]), int(item["qty"]), selling_total, profit,
-                      payment_method, customer_name, customer_phone,
-                      final_total, shift_id, cashier))
+                    """,
+                    (
+                        branch_id, now_dt, receipt_no, barcode, name,
+                        qty, line_total, profit, payment_method, customer_name,
+                        customer_phone, final_total, shift_id, cashier,
+                    ),
+                )
 
-            if payment_method == "CASH":
-                cur.execute("""
-                    INSERT INTO cash_register (branch_id, cash_date, shift_id, type, 
-                        amount, receipt_no, customer_name, payment_method, note, cashier)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """, (branch_id, now, shift_id, "CASH_SALE", final_total,
-                      receipt_no, customer_name, "CASH", f"POS Cash Sale - {receipt_no}", cashier))
-            elif payment_method == "CREDIT":
-                cur.execute("""
-                    INSERT INTO cash_register (branch_id, cash_date, shift_id, type, 
-                        amount, receipt_no, customer_name, payment_method, note, cashier)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """, (branch_id, now, shift_id, "CREDIT_SALE", final_total,
-                      receipt_no, customer_name, "CREDIT", f"Credit Sale - {receipt_no}", cashier))
+            # ---------- 3. Cash register entry ----------
+            reg_type = "CASH_SALE" if payment_method == "CASH" else (
+                "CREDIT_SALE" if payment_method == "CREDIT" else "CASH_SALE"
+            )
+            if not shift_id:
+                try:
+                    shift_id = get_active_shift_id(branch_id)
+                except Exception:
+                    shift_id = ""
 
-                if customer_phone:
-                    cur.execute("""
-                        INSERT INTO debtors (branch_id, debt_id, date_borrowed, customer_name, phone,
-                            total_amount, amount_paid, balance, status, risk_level)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """, (branch_id, f"DEBT-{receipt_no}", now, customer_name,
-                          customer_phone, final_total, 0, final_total, "NOT PAID", "LOW"))
+            cur.execute(
+                """
+                INSERT INTO cash_register (
+                    branch_id, cash_date, shift_id, type, amount,
+                    receipt_no, customer_name, payment_method, note, cashier
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    branch_id, now_dt, shift_id, reg_type, final_total,
+                    receipt_no, customer_name, payment_method,
+                    f"{reg_type} - Receipt {receipt_no}", cashier,
+                ),
+            )
 
-            if shift_id:
-                cur.execute("""
-                    UPDATE shifts 
-                    SET cash_sales = cash_sales + %s,
-                        credit_sales = credit_sales + %s,
-                        transactions = transactions + 1,
-                        total_revenue = total_revenue + %s
-                    WHERE shift_id = %s
-                """, (
-                    final_total if payment_method == "CASH" else 0,
-                    final_total if payment_method == "CREDIT" else 0,
-                    final_total,
-                    shift_id
-                ))
+            # ---------- 4. CREDIT: create or merge debtor ----------
+            if payment_method == "CREDIT":
+                if not customer_name or customer_name.lower() == "walk-in":
+                    return False, "Credit sale requires a named customer"
 
-            if customer_phone:
-                cur.execute("SELECT * FROM customers WHERE branch_id = %s AND phone = %s", (branch_id, customer_phone))
+                # Look for existing unpaid debt for this customer in this branch
+                cur.execute(
+                    """
+                    SELECT debt_id, customer_name, description, total_amount,
+                           amount_paid, balance, notes
+                    FROM debtors
+                    WHERE branch_id = %s
+                      AND LOWER(TRIM(customer_name)) = LOWER(TRIM(%s))
+                      AND balance > 0
+                    ORDER BY date_borrowed ASC
+                    LIMIT 1
+                    """,
+                    (branch_id, customer_name),
+                )
                 existing = cur.fetchone()
 
                 if existing:
-                    cur.execute("""
-                        UPDATE customers 
-                        SET total_orders = total_orders + 1,
-                            total_spent = total_spent + %s,
-                            last_purchase_date = %s,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE branch_id = %s AND phone = %s
-                    """, (final_total, now, branch_id, customer_phone))
-                else:
-                    customer_id = f"CUST{datetime.now().strftime('%Y%m%d%H%M%S')}"
-                    cur.execute("""
-                        INSERT INTO customers (branch_id, customer_id, customer_name, phone, 
-                            total_orders, total_spent, last_purchase_date)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """, (branch_id, customer_id, customer_name, customer_phone, 1, final_total, now))
+                    # MERGE into existing debt
+                    debt_id = existing["debt_id"]
+                    old_amount = float(existing["total_amount"] or 0)
+                    old_balance = float(existing["balance"] or 0)
+                    old_desc = existing["description"] or ""
+                    old_notes = existing["notes"] or ""
 
+                    merged_description = (
+                        f"{old_desc} | {debt_description}"
+                        if old_desc else debt_description
+                    )
+                    if len(merged_description) > 500:
+                        merged_description = merged_description[:497] + "..."
+
+                    merged_notes = (
+                        f"{old_notes} | {now_iso}: +${final_total:.2f}"
+                        if old_notes else f"{now_iso}: +${final_total:.2f}"
+                    )
+                    if len(merged_notes) > 500:
+                        merged_notes = merged_notes[:497] + "..."
+
+                    new_total = old_amount + final_total
+                    new_balance = old_balance + final_total
+
+                    cur.execute(
+                        """
+                        UPDATE debtors
+                        SET total_amount = %s,
+                            balance = %s,
+                            description = %s,
+                            notes = %s,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE debt_id = %s
+                        """,
+                        (new_total, new_balance, merged_description,
+                         merged_notes, debt_id),
+                    )
+                else:
+                    # CREATE new debt
+                    debt_id = f"DEBT-{now_dt.strftime('%Y%m%d%H%M%S')}"
+                    expected = (now_dt + timedelta(days=30)).strftime("%Y-%m-%d")
+
+                    cur.execute(
+                        """
+                        INSERT INTO debtors (
+                            branch_id, debt_id, date_borrowed, customer_name,
+                            phone, total_amount, amount_paid, balance,
+                            credit_limit, expected_repayment_date,
+                            status, risk_level, description, notes
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            branch_id, debt_id, now_iso, customer_name,
+                            customer_phone, final_total, 0, final_total,
+                            0, expected, "NOT PAID", "LOW",
+                            debt_description,
+                            f"{now_iso}: POS credit sale {receipt_no}",
+                        ),
+                    )
+
+                # Record debtor_payments ledger entry (0 amount - just a marker)
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO debtor_payments (
+                            date, debt_id, customer_name, amount_paid,
+                            balance_after, receipt_no, note
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            now_str, debt_id, customer_name, 0,
+                            new_balance if existing else final_total,
+                            receipt_no,
+                            f"Credit sale from POS - Receipt {receipt_no}",
+                        ),
+                    )
+                except Exception as e:
+                    print(f"[checkout] debtor_payments ledger skip: {e}")
+
+            # ---------- 5. Update shift stats ----------
+            if shift_id:
+                try:
+                    cur.execute(
+                        """
+                        UPDATE shifts
+                        SET cash_sales = cash_sales + %s,
+                            credit_sales = credit_sales + %s,
+                            transactions = transactions + 1,
+                            total_revenue = total_revenue + %s
+                        WHERE shift_id = %s
+                        """,
+                        (
+                            final_total if payment_method == "CASH" else 0,
+                            final_total if payment_method == "CREDIT" else 0,
+                            final_total,
+                            shift_id,
+                        ),
+                    )
+                except Exception as e:
+                    print(f"[checkout] shift stats update skip: {e}")
+
+            # ---------- 6. Update customer stats ----------
+            if customer_phone and customer_name and customer_name.lower() != "walk-in":
+                try:
+                    cur.execute(
+                        "SELECT * FROM customers WHERE branch_id = %s AND phone = %s",
+                        (branch_id, customer_phone),
+                    )
+                    existing_cust = cur.fetchone()
+
+                    if existing_cust:
+                        cur.execute(
+                            """
+                            UPDATE customers
+                            SET total_orders = total_orders + 1,
+                                total_spent = total_spent + %s,
+                                last_purchase_date = %s,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE branch_id = %s AND phone = %s
+                            """,
+                            (final_total, now_str, branch_id, customer_phone),
+                        )
+                    else:
+                        customer_id = f"CUST{now_dt.strftime('%Y%m%d%H%M%S')}"
+                        cur.execute(
+                            """
+                            INSERT INTO customers (
+                                branch_id, customer_id, customer_name, phone,
+                                total_orders, total_spent, last_purchase_date
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (branch_id, customer_id, customer_name, customer_phone,
+                             1, final_total, now_str),
+                        )
+                except Exception as e:
+                    print(f"[checkout] customer stats skip: {e}")
+
+            # ---------- 7. Loyalty points (non-credit sales only) ----------
             if customer_phone and payment_method != "CREDIT":
                 try:
                     points_earned = int(final_total)
-                    cur.execute("SELECT * FROM loyalty_points WHERE branch_id = %s AND phone = %s", (branch_id, customer_phone))
+                    cur.execute(
+                        "SELECT * FROM loyalty_points WHERE branch_id = %s AND phone = %s",
+                        (branch_id, customer_phone),
+                    )
                     loyalty_customer = cur.fetchone()
 
                     if loyalty_customer:
-                        cur.execute("""
-                            UPDATE loyalty_points 
+                        cur.execute(
+                            """
+                            UPDATE loyalty_points
                             SET points = points + %s,
                                 total_spent = total_spent + %s,
                                 total_orders = total_orders + 1,
                                 last_visit = %s
                             WHERE branch_id = %s AND phone = %s
-                        """, (points_earned + 50, final_total, now, branch_id, customer_phone))
+                            """,
+                            (points_earned, final_total, now_iso, branch_id, customer_phone),
+                        )
                     else:
-                        cur.execute("""
-                            INSERT INTO loyalty_points (branch_id, customer_name, phone, points, tier,
-                                total_spent, total_orders, last_visit, joined_date)
+                        cur.execute(
+                            """
+                            INSERT INTO loyalty_points (
+                                branch_id, customer_name, phone, points, tier,
+                                total_spent, total_orders, last_visit, joined_date
+                            )
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """, (branch_id, customer_name, customer_phone, points_earned + 50,
-                              "BRONZE", final_total, 1, now, now))
+                            """,
+                            (branch_id, customer_name, customer_phone, points_earned + 50,
+                             "BRONZE", final_total, 1, now_iso, now_iso),
+                        )
                 except Exception as e:
-                    print(f"Loyalty points error (non-critical): {e}")
+                    print(f"[checkout] loyalty skip: {e}")
+
+            # ---------- 8. Customer transactions ----------
+            if customer_phone and customer_name and customer_name.lower() != "walk-in":
+                for item in cart:
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO customer_transactions (
+                                branch_id, transaction_date, customer_name,
+                                phone, receipt_no, barcode, product_name,
+                                quantity, amount
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                branch_id, now_str, customer_name,
+                                customer_phone, receipt_no,
+                                str(item.get("barcode", "")),
+                                str(item.get("name", "")),
+                                float(item.get("qty", 0) or 0),
+                                float(item.get("total", 0) or 0),
+                            ),
+                        )
+                    except Exception as e:
+                        print(f"[checkout] customer_transactions skip: {e}")
 
             conn.commit()
 
@@ -4813,12 +5030,16 @@ def process_checkout_batch(branch_id, checkout_data):
             except Exception:
                 pass
 
-            return True, "Checkout completed successfully"
+            return True, (
+                f"Checkout completed ({payment_method}). "
+                f"Receipt {receipt_no}"
+            )
 
     except Exception as e:
-        print(f"Checkout error: {e}")
+        print(f"[process_checkout_batch] ERROR: {e}")
+        import traceback
+        traceback.print_exc()
         return False, str(e)
-
 
 # ==============================
 # EXPORTS
