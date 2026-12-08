@@ -14,7 +14,9 @@
 #  10. FIXED: Removed name-matching for decimal products. System now accepts
 #      any decimal typed by the user. Amount mode calculates exact fractional
 #      quantities and deducts them from stock.
-#  11. No emojis.
+#  11. FIXED: Credit sale now ALLOWS checkout without a phone number.
+#      Debtor is recorded by name even if phone is empty.
+#  12. No emojis.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -63,7 +65,7 @@ CLEANTER_HEALTH_URL = "http://localhost:9100/health"
 
 def _friendly_date():
     """Date with month name to prevent digit confusion."""
-    return datetime.now().strftime("%Y %b %d %H:%M")   # e.g. 2026 Nov 29 18:34
+    return datetime.now().strftime("%Y %b %d %H:%M")
 
 
 def _short_receipt_number():
@@ -73,9 +75,7 @@ def _short_receipt_number():
 
 def _format_phone(raw):
     """
-    Group a Zimbabwe phone number with hyphens so digits don't blur
-    together on thermal paper (0782905853 -> 078-290-5853).
-    Falls back to returning the original if the input isn't 10 digits.
+    Group a Zimbabwe phone number with hyphens so digits don't blur.
     """
     if not raw:
         return ""
@@ -88,10 +88,6 @@ def _format_phone(raw):
 def _cleanter_payload_from_state():
     """
     Build a Cleanter-compatible receipt payload.
-
-    Line items are one row per product at size "normal" so the printer
-    cannot blur 2 into 3. Numeric columns are widened so line totals sit
-    flush against the right edge of the 32-char thermal line.
     """
     cart = st.session_state.get("last_cart", [])
     receipt_no = st.session_state.get("last_receipt_no", "N/A")
@@ -107,7 +103,6 @@ def _cleanter_payload_from_state():
 
     content = []
 
-    # --- HEADER ---
     content.append({
         "type": "text", "text": "AZIEL INVESTMENTS",
         "align": "center", "bold": True, "size": "normal",
@@ -118,34 +113,23 @@ def _cleanter_payload_from_state():
     })
     content.append({"type": "divider"})
 
-    # --- METADATA ---
     content.append({
-        "type": "text",
-        "text": f"Receipt: {receipt_no}",
-        "size": "normal",
-        "bold": True,
+        "type": "text", "text": f"Receipt: {receipt_no}",
+        "size": "normal", "bold": True,
     })
     content.append({
-        "type": "text",
-        "text": f"Date: {_friendly_date()}",
-        "size": "normal",
+        "type": "text", "text": f"Date: {_friendly_date()}", "size": "normal",
     })
     content.append({
-        "type": "text",
-        "text": f"Customer: {customer_name}",
-        "size": "small",
+        "type": "text", "text": f"Customer: {customer_name}", "size": "small",
     })
     if customer_phone:
         content.append({
-            "type": "text",
-            "text": f"Phone: {_format_phone(customer_phone)}",
+            "type": "text", "text": f"Phone: {_format_phone(customer_phone)}",
             "size": "small",
         })
     content.append({"type": "divider"})
 
-    # --- LINE ITEMS ---
-    # One row per product at size "normal" (prevents 2 -> 3 misreads).
-    # Column budget (32 chars): name 14 + qty 3 + " x " 3 + price 5 + total 7
     total_lines = 0
     total_qty_sold = 0.0
 
@@ -172,67 +156,53 @@ def _cleanter_payload_from_state():
         )
 
         content.append({
-            "type": "text",
-            "text": line_text,
-            "size": "normal",
+            "type": "text", "text": line_text, "size": "normal",
         })
 
     content.append({"type": "divider"})
 
-    # --- TOTALS (Using "text" to force single-line alignment) ---
     content.append({
-        "type": "text", 
-        "text": f"{'Subtotal':<22}{f'${subtotal:.2f}':>10}", 
-        "size": "normal"
+        "type": "text", "text": f"{'Subtotal':<22}{f'${subtotal:.2f}':>10}",
+        "size": "normal",
     })
     content.append({
-        "type": "text", 
-        "text": f"{'Items Sold':<22}{f'{int(total_lines)}':>10}", 
-        "size": "normal"
+        "type": "text", "text": f"{'Items Sold':<22}{f'{int(total_lines)}':>10}",
+        "size": "normal",
     })
     content.append({
-        "type": "text", 
-        "text": f"{'Total Qty':<22}{f'{total_qty_sold:.2f}':>10}", 
-        "size": "normal"
+        "type": "text", "text": f"{'Total Qty':<22}{f'{total_qty_sold:.2f}':>10}",
+        "size": "normal",
     })
 
     if discount > 0:
         content.append({
-            "type": "text", 
-            "text": f"{'Discount':<22}{f'-${discount:.2f}':>10}", 
-            "size": "normal"
+            "type": "text", "text": f"{'Discount':<22}{f'-${discount:.2f}':>10}",
+            "size": "normal",
         })
     if tax > 0:
         content.append({
-            "type": "text", 
-            "text": f"{'Tax':<22}{f'${tax:.2f}':>10}", 
-            "size": "normal"
+            "type": "text", "text": f"{'Tax':<22}{f'${tax:.2f}':>10}",
+            "size": "normal",
         })
 
     content.append({
-        "type": "text", 
-        "text": f"{'TOTAL':<22}{f'${final_total:.2f}':>10}", 
-        "bold": True, 
-        "size": "normal"
+        "type": "text", "text": f"{'TOTAL':<22}{f'${final_total:.2f}':>10}",
+        "bold": True, "size": "normal",
     })
 
-    # --- PAYMENT ---
     content.append({
         "type": "text", "text": f"Payment: {payment_method}", "size": "normal",
     })
     if payment_method == "CASH" and cash_received > 0:
         content.append({
-            "type": "text", 
-            "text": f"{'Cash':<22}{f'${cash_received:.2f}':>10}", 
-            "size": "normal"
+            "type": "text", "text": f"{'Cash':<22}{f'${cash_received:.2f}':>10}",
+            "size": "normal",
         })
         content.append({
-            "type": "text", 
-            "text": f"{'Change':<22}{f'${change:.2f}':>10}", 
-            "size": "normal"
+            "type": "text", "text": f"{'Change':<22}{f'${change:.2f}':>10}",
+            "size": "normal",
         })
 
-    # --- FOOTER ---
     content.append({"type": "divider"})
     content.append({
         "type": "text", "text": "Thank you for shopping!",
@@ -534,7 +504,8 @@ def get_credit_scores(branch_id: str):
 def check_credit_allowed(customer_phone, amount):
     branch_id = _get_session_branch()
     if not customer_phone:
-        return False, "No customer phone provided"
+        # CHANGE: Allow credit without phone — debtor will be recorded by name
+        return True, "No phone - credit will be recorded by name"
     scores_df = get_credit_scores(branch_id)
     if scores_df.empty:
         return True, "New customer"
@@ -661,10 +632,7 @@ def update_cart_quantity(index, new_qty):
 
 
 def supports_decimal_quantity(product_name, category=""):
-    """
-    Always return True to allow the user to enter decimals
-    (e.g., 0.5 bread, 1.2 kg) regardless of the product name.
-    """
+    """Always return True to allow decimals regardless of name."""
     return True
 
 
@@ -763,8 +731,7 @@ def pos_page():
             pdf_file = generate_receipt_pdf(st.session_state.receipt)
             if pdf_file:
                 st.download_button(
-                    "Download PDF",
-                    data=pdf_file,
+                    "Download PDF", data=pdf_file,
                     file_name=(
                         f"receipt_{st.session_state.get('last_receipt_no', 'receipt')}.pdf"
                     ),
@@ -804,7 +771,6 @@ def pos_page():
     # ============================================================
     left_col, right_col = st.columns([3, 2], gap="medium")
 
-    # LEFT COLUMN
     with left_col:
         if products_df.empty:
             st.warning(f"No products found for branch {user_branch}.")
@@ -813,7 +779,6 @@ def pos_page():
                 st.rerun()
             return
 
-        # Quick action products
         sales_df = load_sales(branch_id=user_branch)
         if not sales_df.empty and "name" in sales_df.columns:
             top_products = sales_df.groupby("name")["items"].sum().nlargest(6).index.tolist()
@@ -848,7 +813,6 @@ def pos_page():
                                 qty_text = f"{new_qty:.2f}" if is_dec else f"{int(new_qty)}"
                                 st.toast(f"Updated {product['name']} to qty {qty_text}")
 
-        # Search + add
         st.markdown("**Search Product**")
         s1, s2, s3 = st.columns([3, 1, 1])
         with s1:
@@ -905,7 +869,6 @@ def pos_page():
                         final_qty = quick_qty / price_per_unit
                     else:
                         final_qty = 0
-                # Since is_decimal is always True, we no longer force int() 
                 if final_qty <= 0:
                     final_qty = 0
 
@@ -934,7 +897,6 @@ def pos_page():
 
         st.markdown("---")
 
-        # Cart display
         st.markdown(f"**Cart ({len(cart)} items)**")
 
         if not cart:
@@ -964,7 +926,6 @@ def pos_page():
                         remove_from_cart(idx)
                         st.rerun()
 
-    # RIGHT COLUMN
     with right_col:
         if not cart:
             st.info("Add items to see totals and checkout.")
@@ -973,7 +934,6 @@ def pos_page():
         cart_df = pd.DataFrame(cart)
         subtotal = cart_df["total"].sum()
 
-        # Totals
         st.markdown("**Totals**")
         t1, t2 = st.columns(2)
         with t1:
@@ -1008,7 +968,6 @@ def pos_page():
 
         st.markdown("---")
 
-        # Customer
         st.markdown("**Customer**")
         customer_suggestions = get_customer_suggestions(user_branch)
         customer_phones = get_customer_phone_suggestions(user_branch)
@@ -1062,7 +1021,6 @@ def pos_page():
 
         st.markdown("---")
 
-        # Receipt style
         receipt_style = st.selectbox(
             "Receipt Format",
             ["Standard", "Premium (Boxed)", "Thermal (58mm)", "HTML Print"],
@@ -1070,7 +1028,6 @@ def pos_page():
         )
         st.session_state.receipt_style = receipt_style
 
-        # Payment
         st.markdown("**Payment**")
         p1, p2 = st.columns(2)
         with p1:
@@ -1094,8 +1051,10 @@ def pos_page():
             else:
                 st.success(f"Change: ${change:.2f}")
         elif payment_method == "CREDIT":
-            if has_active_credit(customer_phone_clean):
-                st.error("Customer has unpaid debt.")
+            # CHANGED: Phone is NO LONGER required for credit sales.
+            # Debtor is recorded by name even if phone is empty.
+            if customer_display == "Walk-in" or not customer_display.strip():
+                st.error("Credit sale requires a customer NAME (not Walk-in).")
                 can_checkout = False
             else:
                 allowed, msg = check_credit_allowed(customer_phone_clean, final_total)
@@ -1103,7 +1062,13 @@ def pos_page():
                     st.error(f"Credit denied: {msg}")
                     can_checkout = False
                 else:
-                    st.warning(f"Credit approved: {msg}")
+                    if customer_phone_clean:
+                        st.warning(f"Credit approved: {msg}")
+                    else:
+                        st.warning(
+                            "Credit approved (no phone) — debtor will be "
+                            "recorded by name only."
+                        )
 
         # Loyalty
         points_earned = 0
@@ -1135,7 +1100,6 @@ def pos_page():
 
         st.markdown("---")
 
-        # Actions
         a1, a2 = st.columns(2)
         with a1:
             if st.button("Clear Cart", key="clear_cart_btn", use_container_width=True):
@@ -1266,7 +1230,6 @@ def pos_page():
                         st.session_state.checkout_processing = False
                         _drop_product_cache()
 
-        # Saved carts
         if st.session_state.saved_carts:
             with st.expander("Saved Carts", expanded=False):
                 for cname in list(st.session_state.saved_carts.keys()):
@@ -1278,9 +1241,6 @@ def pos_page():
                             load_saved_cart(cname)
                             st.rerun()
 
-    # ============================================================
-    # LAST RECEIPT (REPRINT)
-    # ============================================================
     if (
         st.session_state.last_receipt
         and not st.session_state.get("show_receipt", False)
@@ -1318,8 +1278,5 @@ def pos_page():
         st.rerun()
 
 
-# ==============================
-# MAIN GUARD
-# ==============================
 if __name__ == "__main__":
-    pos_page()
+    pos_page() 
