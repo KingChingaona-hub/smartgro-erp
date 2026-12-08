@@ -1230,9 +1230,34 @@ def settings_page():
         st.session_state.settings_force_refresh = True
         st.rerun()
 
+# ============================================================
+# TEMPORARY: ONE-TIME MIGRATION (remove after use)
+# ============================================================
+if st.session_state.get("role") == "owner":
+    st.markdown("---")
+    with st.expander("🔧 One-Time Migration: Floating → Debtors", expanded=False):
+        st.caption(
+            "Copies all floating_credits into the debtors table. "
+            "Safe to re-run — skips rows already migrated."
+        )
+        if st.button("Run Migration Now", type="primary", key="run_floating_migration"):
+            with st.spinner("Migrating..."):
+                try:
+                    from backend.scripts.migrate_floating_to_debtors import migrate_floating_to_debtors
+                    m, s, errs = migrate_floating_to_debtors()
+                    st.success(f"✅ Migrated: {m} | Skipped (already exists): {s}")
+                    if errs:
+                        st.warning(f"{len(errs)} errors — check terminal")
+                        with st.expander("Show errors"):
+                            st.code("\n".join(errs[:20]))
+                    st.cache_data.clear()
+                except Exception as e:
+                    st.error(f"Migration failed: {e}")
+                    
 
 # ==============================
 # MAIN
 # ==============================
 if __name__ == "__main__":
     settings_page()
+    
