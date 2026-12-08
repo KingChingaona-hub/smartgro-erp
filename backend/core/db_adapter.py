@@ -4701,7 +4701,7 @@ def process_checkout_batch(branch_id, checkout_data):
             if not receipt_no:
                 return False, "No receipt number"
 
-            # 1. Deduct stock
+            # ---------- 1. Deduct stock ----------
             for item in cart:
                 barcode = str(item.get("barcode", "")).strip()
                 qty = float(item.get("qty", 0) or 0)
@@ -4712,7 +4712,7 @@ def process_checkout_batch(branch_id, checkout_data):
                         (qty, branch_id, barcode),
                     )
 
-            # 2. Insert sales
+            # ---------- 2. Insert sales rows ----------
             for item in cart:
                 barcode = str(item.get("barcode", "")).strip()
                 name = str(item.get("name", "Item"))
@@ -4731,12 +4731,14 @@ def process_checkout_batch(branch_id, checkout_data):
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (branch_id, now_dt, receipt_no, barcode, name,
-                     qty, line_total, profit, payment_method, customer_name,
-                     customer_phone, final_total, shift_id, cashier),
+                    (
+                        branch_id, now_dt, receipt_no, barcode, name,
+                        qty, line_total, profit, payment_method, customer_name,
+                        customer_phone, final_total, shift_id, cashier,
+                    ),
                 )
 
-            # 3. Cash register
+            # ---------- 3. Cash register entry ----------
             if not shift_id:
                 try:
                     shift_id = get_active_shift_id(branch_id)
@@ -4752,17 +4754,19 @@ def process_checkout_batch(branch_id, checkout_data):
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (branch_id, now_dt, shift_id, reg_type, final_total,
-                 receipt_no, customer_name, payment_method,
-                 f"{reg_type} - Receipt {receipt_no}", cashier),
+                (
+                    branch_id, now_dt, shift_id, reg_type, final_total,
+                    receipt_no, customer_name, payment_method,
+                    f"{reg_type} - Receipt {receipt_no}", cashier,
+                ),
             )
 
-            # 4. CREDIT: record to debtors
+            # ---------- 4. CREDIT: record to debtors ----------
             if payment_method == "CREDIT":
                 if not customer_name or customer_name.lower() == "walk-in":
                     return False, "Credit sale requires a named customer"
 
-                # Search for existing unpaid debt (case-insensitive match)
+                # Search for existing unpaid debt
                 cur.execute(
                     """
                     SELECT debt_id, total_amount, balance, description, notes
@@ -4805,37 +4809,67 @@ def process_checkout_batch(branch_id, checkout_data):
                             notes = %s
                         WHERE debt_id = %s
                         """,
-                        (old_amount + final_total, old_balance + final_total,
-                         new_desc, new_notes, debt_id),
+                        (
+                            old_amount + final_total,
+                            old_balance + final_total,
+                            new_desc,
+                            new_notes,
+                            debt_id,
+                        ),
                     )
-                else:
-                    # INSERT new row
-                    debt_id = f"DEBT-{now_dt.strftime('%Y%m%d%H%M%S')}"
+                    print(f"[CHECKOUT] DEBTOR MERGED: {debt_id} +${final_total:.2f}")
 
-                    items_str = ", ".join([
-                        f"{float(it.get('qty',0) or 0):g}x {str(it.get('name',''))[:20]}"
-                        for it in cart
-                    ])[:200]
+                else:
+                    # INSERT new debtor
+                    debt_id = f"DEBT-{now_dt.strftime('%Y%m%d%H%M%S')}"
+                    expected_date = (now_dt + timedelta(days=30)).date()
+
+                    items_str = ", ".join(
+                        [
+                            f"{float(it.get('qty', 0) or 0):g}x {str(it.get('name', ''))[:20]}"
+                            for it in cart
+                        ]
+                    )[:200]
 
                     new_desc = f"POS {receipt_no}: {items_str}"[:500]
                     new_notes = f"{now_str}: POS credit sale"[:500]
 
-                    cur.execute(
-                        """
-                        INSERT INTO debtors (
-                            branch_id, debt_id, date_borrowed, customer_name,
-                            phone, total_amount, amount_paid, balance,
-                            credit_limit, expected_repayment_date,
-                            status, risk_level, description, notes
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO debtors (
+                                branch_id, debt_id, date_borrowed, customer_name,
+                                phone, total_amount, amount_paid, balance,
+                                credit_limit, expected_repayment_date,
+                                status, risk_level, description, notes
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                branch_id,
+                                debt_id,
+                                now_dt,
+                                customer_name,
+                                customer_phone or "",
+                                final_total,
+                                0,
+                                final_total,
+                                0,
+                                expected_date,
+                                "NOT PAID",
+                                "LOW",
+                                new_desc,
+                                new_notes,
+                            ),
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        (branch_id, debt_id, now_dt, customer_name,
-                         customer_phone, final_total, 0, final_total,
-                         0, None, "NOT PAID", "LOW", new_desc, new_notes),
-                    )
+                        print(f"[CHECKOUT] DEBTOR INSERTED: {debt_id} for {customer_name} amt={final_total}")
+                    except Exception as dbe:
+                        print(f"[CHECKOUT] DEBTOR INSERT FAILED: {dbe}")
+                        import traceback
+                        traceback.print_exc()
+                        raise
 
-            # 5. Shift stats (best-effort)
+            # ---------- 5. Shift stats ----------
             if shift_id:
                 try:
                     cur.execute(
@@ -4847,14 +4881,17 @@ def process_checkout_batch(branch_id, checkout_data):
                             total_revenue = total_revenue + %s
                         WHERE shift_id = %s
                         """,
-                        (final_total if payment_method == "CASH" else 0,
-                         final_total if payment_method == "CREDIT" else 0,
-                         final_total, shift_id),
+                        (
+                            final_total if payment_method == "CASH" else 0,
+                            final_total if payment_method == "CREDIT" else 0,
+                            final_total,
+                            shift_id,
+                        ),
                     )
                 except Exception as e:
                     print(f"[checkout] shift update skipped: {e}")
 
-            # 6. Customer stats (best-effort)
+            # ---------- 6. Customer stats ----------
             if customer_phone and customer_name.lower() != "walk-in":
                 try:
                     cur.execute(
@@ -4874,13 +4911,21 @@ def process_checkout_batch(branch_id, checkout_data):
                             "INSERT INTO customers (branch_id, customer_id, customer_name, "
                             "phone, total_orders, total_spent, last_purchase_date) "
                             "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                            (branch_id, customer_id, customer_name, customer_phone,
-                             1, final_total, now_str),
+                            (
+                                branch_id,
+                                customer_id,
+                                customer_name,
+                                customer_phone,
+                                1,
+                                final_total,
+                                now_str,
+                            ),
                         )
                 except Exception as e:
                     print(f"[checkout] customer stats skipped: {e}")
 
             conn.commit()
+            print(f"[CHECKOUT] COMMIT OK — receipt={receipt_no} method={payment_method}")
 
             try:
                 st.cache_data.clear()
