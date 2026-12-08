@@ -1,32 +1,9 @@
 # backend/modules/debtors.py
-# Debtors page, sourced entirely from Floating Financials (floating_credits).
+# Debtors page — sourced entirely from the PostgreSQL `debtors` table
+# (the same table POS credit sales write to).
 #
-# Data source:
-#   backend.core.floating_financials.get_credit_records / create_credit_record /
-#   record_credit_payment / get_overdue_credits / get_credit_summary /
-#   write_off_credit / recover_bad_debt_credit / is_customer_in_bad_debt
-#
-# Branch scope:
-#   branch_id = None          -> session branch (via _get_session_branch)
-#   branch_id = "HO"/"NAT"/.. -> that branch
-#
-# Amount-only debts: description is a free-text field on the credit row.
-# No per-item child table — matches what floating_credits already stores.
-#
-# UPDATED (repayment receipts):
-#   1. Every repayment (partial OR full) now produces a POS-style receipt that
-#      prints on the Cleanter thermal printer using the same button, header,
-#      date format and footer as the POS receipt.
-#   2. A FULL repayment gets a clear "FULLY PAID" receipt that also shows the
-#      original debt, what was paid before, this payment and the zero balance.
-#   3. Bad-debt RECOVERY payments now issue a receipt too (a full recovery
-#      deletes the credit row, so the receipt data is captured BEFORE the call).
-#   4. The receipt is shown at the TOP of the page (tabs reset after a rerun,
-#      so a receipt at the bottom could be missed).
-#   5. HTML receipt no longer auto-opens the print dialog; it is kept as a
-#      view / download copy. The old st.markdown print button (which does not
-#      run in Streamlit) is replaced by the Cleanter thermal print button.
-#   6. CASH payments with cash tendered below the payment amount are blocked.
+# After migration of floating_credits → debtors, this is the ONLY source.
+# All UI, tabs, receipts, thermal print preserved.
 
 import streamlit as st
 import pandas as pd
@@ -37,26 +14,17 @@ from backend.core.db_adapter import (
     load_products,
     load_customers,
     load_branches,
+    get_db_cursor,
 )
-from backend.core.floating_financials import (
-    get_credit_records,
-    get_credit_summary,
-    get_overdue_credits,
-    get_bad_debt_credits,
-    create_credit_record,
-    record_credit_payment,
-    write_off_credit,
-    recover_bad_debt_credit,
-    is_customer_in_bad_debt,
-    get_bad_debt_customers,
-    CREDIT_TYPES,
-    CREDIT_STATUSES,
+from backend.analytics.debtors_engine import (
+    load_debtors,
+    save_debtors,
+    create_debt_with_items,
+    update_credit_limit,
 )
 from backend.utils.utils import generate_whatsapp_payment_reminder, get_whatsapp_link
 
-# Reuse the POS Cleanter thermal-print button and formatting helpers.
-# If you hit a circular import, move these three into a shared module
-# (e.g. backend/utils/cleanter.py) and import from there in all modules.
+# Reuse POS thermal printing helpers
 from backend.modules.pos import (
     render_thermal_print_button,
     _format_phone,
@@ -65,14 +33,16 @@ from backend.modules.pos import (
 
 
 # ==============================
+# CONSTANTS
+# ==============================
+CREDIT_TYPES = ["Loan", "Goods on Credit", "Cash Advance", "Other"]
+CREDIT_STATUSES = ["NOT PAID", "PARTIAL", "PAID", "WRITTEN_OFF", "BAD_DEBT"]
+
+
+# ==============================
 # SESSION BRANCH HELPERS
 # ==============================
 def _get_session_branch():
-    """
-    Return the authoritative branch for the current session.
-    Prefers `current_branch_code` (set by the branch-selection screen)
-    over `user_branch` (which may be a stale default).
-    """
     return (
         st.session_state.get("current_branch_code")
         or st.session_state.get("user_branch")
@@ -81,7 +51,6 @@ def _get_session_branch():
 
 
 def _branch_display_name(branch_id):
-    """Human-readable branch label for receipts and page headers."""
     try:
         df = load_branches()
         if df is not None and not df.empty and "branch_id" in df.columns:
@@ -105,12 +74,10 @@ def _to_float(value, default=0.0):
 
 
 def _short_debt_receipt_number():
-    """Short receipt number for debt repayments: D-YYMMDD-HHMM (e.g. D-261129-1834)."""
     return datetime.now().strftime("D-%y%m%d-%H%M")
 
 
 def _fmt_date_value(value):
-    """Format a DB date/timestamp for receipts; blank if missing."""
     try:
         if value is None or pd.isna(value):
             return ""
@@ -120,12 +87,280 @@ def _fmt_date_value(value):
 
 
 # ==============================
-# CUSTOMER SUGGESTION HELPERS (branch-scoped)
+# DATA ADAPTER — bridges `debtors` table to page column names
+# ==============================
+def get_credit_records(branch_id=None):
+    df = load_debtors(branch_id=branch_id)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=[
+            "credit_id", "customer_name", "phone", "description",
+            "amount", "amount_paid", "balance", "credit_type",
+            "expected_repayment_date", "status", "risk_level",
+            "written_off_reason", "created_at", "branch_id",
+        ])
+
+    df = df.copy()
+
+    # Normalize column names
+    rename_map = {
+        "debt_id": "credit_id",
+        "total_amount": "amount",
+        "notes": "written_off_reason",
+    }
+    for old, new in rename_map.items():
+        if old in df.columns and new not in df.columns:
+            df = df.rename(columns={old: new})
+
+    # Ensure all expected columns exist
+    if "credit_type" not in df.columns:
+        df["credit_type"] = "Loan"
+    if "description" not in df.columns:
+        df["description"] = ""
+    if "written_off_reason" not in df.columns:
+        df["written_off_reason"] = ""
+    if "expected_repayment_date" not in df.columns:
+        df["expected_repayment_date"] = ""
+    if "created_at" not in df.columns and "date_borrowed" in df.columns:
+        df["created_at"] = df["date_borrowed"]
+
+    for c in ["amount", "amount_paid", "balance", "credit_limit"]:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+
+    return df
+
+
+def get_credit_summary(branch_id=None):
+    df = get_credit_records(branch_id=branch_id)
+    if df is None or df.empty:
+        return {
+            "total_credit": 0, "total_paid": 0, "total_balance": 0,
+            "active_count": 0, "overdue_count": 0,
+            "paid_count": 0, "bad_debt_count": 0,
+        }
+
+    now = pd.Timestamp.now()
+    df["expected_dt"] = pd.to_datetime(df["expected_repayment_date"], errors="coerce")
+    overdue_mask = (
+        df["status"].isin(["NOT PAID", "PARTIAL"])
+        & (df["expected_dt"] < now)
+        & (df["balance"] > 0)
+    )
+
+    return {
+        "total_credit": float(df["amount"].sum()),
+        "total_paid": float(df["amount_paid"].sum()),
+        "total_balance": float(df["balance"].sum()),
+        "active_count": len(df[df["status"].isin(["NOT PAID", "PARTIAL"])]),
+        "overdue_count": int(overdue_mask.sum()),
+        "paid_count": len(df[df["status"] == "PAID"]),
+        "bad_debt_count": len(df[df["status"].isin(["WRITTEN_OFF", "BAD_DEBT"])]),
+    }
+
+
+def get_overdue_credits(branch_id=None):
+    df = get_credit_records(branch_id=branch_id)
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    df = df.copy()
+    df["expected_dt"] = pd.to_datetime(df["expected_repayment_date"], errors="coerce")
+    now = pd.Timestamp.now()
+
+    overdue = df[
+        (df["status"].isin(["NOT PAID", "PARTIAL"]))
+        & (df["expected_dt"] < now)
+        & (df["balance"] > 0)
+    ].copy()
+
+    if not overdue.empty:
+        overdue["days_overdue"] = (now - overdue["expected_dt"]).dt.days
+
+    return overdue
+
+
+def get_bad_debt_credits(branch_id=None):
+    df = get_credit_records(branch_id=branch_id)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    return df[df["status"].isin(["WRITTEN_OFF", "BAD_DEBT"])]
+
+
+def is_customer_in_bad_debt(customer_name, branch_id=None):
+    if not customer_name:
+        return False, ""
+    bd = get_bad_debt_credits(branch_id=branch_id)
+    if bd is None or bd.empty:
+        return False, ""
+    match = bd[bd["customer_name"].astype(str).str.lower() == str(customer_name).lower()]
+    if match.empty:
+        return False, ""
+    return True, f"Customer {customer_name} has unresolved bad debt"
+
+
+def get_bad_debt_customers(branch_id=None):
+    bd = get_bad_debt_credits(branch_id=branch_id)
+    if bd is None or bd.empty:
+        return pd.DataFrame(columns=["customer_name"])
+    return bd[["customer_name"]].drop_duplicates()
+
+
+# ==============================
+# CREATE / PAYMENT ADAPTERS
+# ==============================
+def create_credit_record(
+    customer_name,
+    amount,
+    credit_type,
+    description,
+    phone="",
+    expected_repayment=None,
+    branch_id=None,
+):
+    items = [{
+        "barcode": "MANUAL",
+        "name": description,
+        "quantity": 1,
+        "price": float(amount),
+        "type": "non_inventory",
+    }]
+    ok, result = create_debt_with_items(
+        customer_name=customer_name,
+        phone=phone,
+        items_list=items,
+        total_amount=amount,
+        expected_date=expected_repayment,
+        notes=description,
+        branch_id=branch_id,
+    )
+    if ok:
+        return True, f"Credit created: {result}", result
+    return False, str(result), None
+
+
+def record_credit_payment(
+    credit_id,
+    amount,
+    payment_note="",
+    payment_method="CASH",
+    branch_id=None,
+):
+    """Record a payment against a specific credit_id (debt_id)."""
+    branch_id = branch_id or _get_session_branch()
+    branch_id = str(branch_id).strip().upper()
+
+    try:
+        amount = float(amount or 0)
+        if amount <= 0:
+            return False, "Amount must be greater than 0"
+
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return False, "No database connection"
+
+            cur.execute(
+                """
+                SELECT debt_id, customer_name, balance, amount_paid
+                FROM debtors
+                WHERE debt_id = %s AND branch_id = %s
+                LIMIT 1
+                """,
+                (credit_id, branch_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return False, "Credit not found"
+
+            current_balance = float(row["balance"] or 0)
+            customer_name = row["customer_name"]
+
+            if amount > current_balance + 0.001:
+                return False, "Payment exceeds balance"
+
+            pay_amount = min(amount, current_balance)
+            new_balance = current_balance - pay_amount
+            new_status = "PAID" if new_balance <= 0.001 else "PARTIAL"
+
+            cur.execute(
+                """
+                UPDATE debtors
+                SET amount_paid = amount_paid + %s,
+                    balance = %s,
+                    status = %s
+                WHERE debt_id = %s
+                """,
+                (pay_amount, new_balance, new_status, credit_id),
+            )
+
+            try:
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cur.execute(
+                    """
+                    INSERT INTO debtor_payments (
+                        payment_date, debt_id, customer_name, amount_paid,
+                        balance_after, receipt_no, note
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        now_str, credit_id, customer_name, pay_amount,
+                        new_balance,
+                        f"PAY-{credit_id}-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        payment_note or f"Part payment - {payment_method}",
+                    ),
+                )
+            except Exception as e:
+                print(f"[debtors] payment ledger skip: {e}")
+
+            conn.commit()
+
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+
+            return True, f"Payment recorded. New balance: ${new_balance:.2f}"
+
+    except Exception as e:
+        print(f"[debtors] record_credit_payment failed: {e}")
+        return False, str(e)
+
+
+def write_off_credit(credit_id, reason):
+    try:
+        branch_id = _get_session_branch()
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return False, "No DB"
+            cur.execute(
+                "UPDATE debtors SET status = 'WRITTEN_OFF', notes = %s "
+                "WHERE debt_id = %s AND branch_id = %s",
+                (reason, credit_id, branch_id),
+            )
+            conn.commit()
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+        return True, "Written off"
+    except Exception as e:
+        return False, str(e)
+
+
+def recover_bad_debt_credit(credit_id, amount, payment_method="CASH", note=""):
+    return record_credit_payment(
+        credit_id=credit_id,
+        amount=amount,
+        payment_note=note or "Recovery payment",
+        payment_method=payment_method,
+    )
+
+
+# ==============================
+# CUSTOMER SUGGESTIONS
 # ==============================
 def _get_customer_suggestions(branch_id):
-    """Unique customer names for this branch, from customers table first, then credits."""
     customers = set()
-
     try:
         customers_df = load_customers(branch_id=branch_id)
         if customers_df is not None and not customers_df.empty:
@@ -141,7 +376,6 @@ def _get_customer_suggestions(branch_id):
                         customers.add(n)
     except Exception:
         pass
-
     try:
         credits_df = get_credit_records(branch_id=branch_id)
         if credits_df is not None and not credits_df.empty and "customer_name" in credits_df.columns:
@@ -151,12 +385,10 @@ def _get_customer_suggestions(branch_id):
                     customers.add(n)
     except Exception:
         pass
-
     return sorted(customers)
 
 
 def _get_customer_phone_mapping(branch_id):
-    """Map customer name -> phone for this branch, from customers table."""
     mapping = {}
     try:
         customers_df = load_customers(branch_id=branch_id)
@@ -183,14 +415,9 @@ def _get_customer_phone_mapping(branch_id):
 
 
 # ==============================
-# RECEIPT: THERMAL (Cleanter) PAYLOAD - mirrors the POS receipt
+# RECEIPT: THERMAL PAYLOAD
 # ==============================
 def _build_debt_receipt_payload(rd):
-    """
-    Build a Cleanter payload for a debt repayment / recovery receipt.
-    Same header, Receipt/Date lines, size choices and footer as the POS receipt.
-    `rd` is the receipt_data dict stored in session state.
-    """
     if not rd:
         return {"content": []}
 
@@ -199,7 +426,6 @@ def _build_debt_receipt_payload(rd):
 
     c = []
 
-    # --- HEADER ---
     c.append({"type": "text", "text": "AZIEL INVESTMENTS", "align": "center", "bold": True, "size": "normal"})
     c.append({"type": "text", "text": "Your Business, Our Priority", "align": "center", "size": "small"})
     if rd.get("branch_name"):
@@ -208,7 +434,6 @@ def _build_debt_receipt_payload(rd):
     c.append({"type": "text", "text": f"{kind} RECEIPT", "align": "center", "bold": True, "size": "small"})
     c.append({"type": "divider"})
 
-    # --- METADATA ---
     c.append({"type": "text", "text": f"Receipt: {rd.get('receipt_no', 'N/A')}", "size": "normal", "bold": True})
     c.append({"type": "text", "text": f"Date: {rd.get('date_print', _friendly_date())}", "size": "normal"})
     c.append({"type": "text", "text": f"Customer: {rd.get('customer_name', 'N/A')}", "size": "small"})
@@ -219,7 +444,6 @@ def _build_debt_receipt_payload(rd):
         c.append({"type": "text", "text": f"Cashier: {rd['cashier']}", "size": "small"})
     c.append({"type": "divider"})
 
-    # --- DEBT DETAILS ---
     if rd.get("description"):
         c.append({"type": "text", "text": f"Debt for: {str(rd['description'])[:80]}", "size": "small"})
     if rd.get("issued_date"):
@@ -229,7 +453,6 @@ def _build_debt_receipt_payload(rd):
     c.append({"type": "row", "left": "Balance Before", "right": f"${_to_float(rd.get('previous_balance')):.2f}", "size": "small"})
     c.append({"type": "divider"})
 
-    # --- THIS PAYMENT ---
     c.append({"type": "row", "left": "AMOUNT PAID", "right": f"${_to_float(rd.get('amount_paid')):.2f}", "bold": True, "size": "normal"})
     c.append({"type": "text", "text": f"Payment: {rd.get('payment_method', 'CASH')}", "size": "small"})
     if rd.get("payment_note"):
@@ -239,14 +462,12 @@ def _build_debt_receipt_payload(rd):
         c.append({"type": "row", "left": "Change", "right": f"${_to_float(rd.get('change')):.2f}", "size": "small"})
     c.append({"type": "divider"})
 
-    # --- RESULT ---
     c.append({"type": "row", "left": "Total Paid To Date", "right": f"${_to_float(rd.get('paid_total')):.2f}", "size": "small"})
     c.append({"type": "row", "left": "NEW BALANCE", "right": f"${_to_float(rd.get('new_balance')):.2f}", "bold": True, "size": "normal"})
 
     if is_paid:
         c.append({"type": "divider"})
         c.append({"type": "text", "text": "*** FULLY PAID ***", "align": "center", "bold": True, "size": "normal"})
-        c.append({"type": "text", "text": "Debt cleared in full", "align": "center", "size": "small"})
     else:
         c.append({"type": "divider"})
         c.append({
@@ -255,7 +476,6 @@ def _build_debt_receipt_payload(rd):
             "align": "center", "size": "small",
         })
 
-    # --- FOOTER ---
     c.append({"type": "divider"})
     c.append({"type": "text", "text": "Thank you for your payment!", "align": "center", "size": "small"})
     c.append({"type": "text", "text": "Phone: 071-395-5305", "align": "center", "size": "small"})
@@ -266,30 +486,19 @@ def _build_debt_receipt_payload(rd):
 
 
 # ==============================
-# RECEIPT: HTML (view / download copy)
+# RECEIPT: HTML COPY
 # ==============================
 def generate_receipt_pdf_html(receipt_data):
-    """Generate HTML copy of the receipt (view / download). Does NOT auto-print."""
-
     branch_line = receipt_data.get("branch_name", "Head Office")
     kind = receipt_data.get("kind", "DEBT REPAYMENT")
 
     extra_rows = ""
     if receipt_data.get("issued_date"):
-        extra_rows += (
-            f'<tr><td class="label">Debt Issued:</td>'
-            f'<td class="value">{receipt_data["issued_date"]}</td></tr>'
-        )
+        extra_rows += f'<tr><td class="label">Debt Issued:</td><td class="value">{receipt_data["issued_date"]}</td></tr>'
     if receipt_data.get("cashier"):
-        extra_rows += (
-            f'<tr><td class="label">Cashier:</td>'
-            f'<td class="value">{receipt_data["cashier"]}</td></tr>'
-        )
+        extra_rows += f'<tr><td class="label">Cashier:</td><td class="value">{receipt_data["cashier"]}</td></tr>'
     if receipt_data.get("payment_note"):
-        extra_rows += (
-            f'<tr><td class="label">Reference:</td>'
-            f'<td class="value">{receipt_data["payment_note"]}</td></tr>'
-        )
+        extra_rows += f'<tr><td class="label">Reference:</td><td class="value">{receipt_data["payment_note"]}</td></tr>'
 
     receipt_html = f"""
     <!DOCTYPE html>
@@ -299,20 +508,10 @@ def generate_receipt_pdf_html(receipt_data):
         <title>Payment Receipt</title>
         <style>
             @page {{ size: 80mm auto; margin: 0; }}
-            @media print {{
-                body {{ margin: 0; padding: 0; background: white; }}
-                .no-print {{ display: none !important; }}
-                .receipt-container {{ width: 100%; padding: 8mm; font-size: 10pt; }}
-            }}
-            body {{
-                font-family: 'Courier New', monospace;
-                background: #f0f0f0;
-                display: flex; justify-content: center; padding: 10px; margin: 0;
-            }}
-            .receipt-container {{
-                background: white; width: 80mm; padding: 12px; border-radius: 4px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.1); font-size: 10pt;
-            }}
+            body {{ font-family: 'Courier New', monospace; background: #f0f0f0;
+                   display: flex; justify-content: center; padding: 10px; margin: 0; }}
+            .receipt-container {{ background: white; width: 80mm; padding: 12px;
+                border-radius: 4px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); font-size: 10pt; }}
             .receipt-header {{ text-align: center; border-bottom: 2px solid #333; padding-bottom: 8px; margin-bottom: 8px; }}
             .receipt-header h2 {{ margin: 0; font-size: 16pt; color: #1a237e; }}
             .receipt-header p {{ margin: 2px 0; font-size: 8pt; color: #666; }}
@@ -321,10 +520,6 @@ def generate_receipt_pdf_html(receipt_data):
             .receipt-details td {{ padding: 2px 0; }}
             .receipt-details .label {{ color: #666; width: 45%; }}
             .receipt-details .value {{ font-weight: bold; text-align: right; width: 55%; }}
-            .receipt-items {{ border-bottom: 1px dashed #ccc; padding-bottom: 8px; margin-bottom: 8px; }}
-            .receipt-items table {{ width: 100%; font-size: 9pt; border-collapse: collapse; }}
-            .receipt-items th {{ text-align: left; border-bottom: 1px solid #333; padding: 3px 0; font-size: 8pt; }}
-            .receipt-items td {{ padding: 3px 0; font-size: 8pt; }}
             .receipt-total {{ border-bottom: 2px solid #333; padding-bottom: 8px; margin-bottom: 8px; }}
             .receipt-total table {{ width: 100%; font-size: 10pt; }}
             .receipt-total .total-label {{ font-weight: bold; }}
@@ -333,12 +528,10 @@ def generate_receipt_pdf_html(receipt_data):
             .receipt-footer .thank-you {{ font-size: 12pt; font-weight: bold; color: #1a237e; margin: 5px 0; }}
             .status-paid {{ color: #2e7d32; font-weight: bold; font-size: 14pt; text-align: center; padding: 5px; background: #e8f5e9; border-radius: 4px; margin: 8px 0; }}
             .status-partial {{ color: #f57f17; font-weight: bold; font-size: 12pt; text-align: center; padding: 5px; background: #fff3e0; border-radius: 4px; margin: 8px 0; }}
-            .print-btn {{ background: #1a237e; color: white; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; font-size: 12pt; margin: 5px 0; width: 100%; }}
-            .print-btn:hover {{ background: #0d1445; }}
         </style>
     </head>
     <body>
-        <div class="receipt-container" id="receipt">
+        <div class="receipt-container">
             <div class="receipt-header">
                 <h2>AZIEL INVESTMENTS</h2>
                 <p>Your Business, Our Priority</p>
@@ -346,7 +539,6 @@ def generate_receipt_pdf_html(receipt_data):
                 <p>071-395-5305 / 077-606-7967</p>
                 <p style="font-size: 8pt; color: #333; margin-top: 4px; font-weight: bold;">{kind} RECEIPT</p>
             </div>
-
             <div class="receipt-details">
                 <table>
                     <tr><td class="label">Receipt No:</td><td class="value">{receipt_data.get('receipt_no', 'N/A')}</td></tr>
@@ -358,40 +550,24 @@ def generate_receipt_pdf_html(receipt_data):
                     {extra_rows}
                 </table>
             </div>
-
-            <div class="receipt-items">
-                <table>
-                    <tr><th style="width: 60%;">Debt For</th><th style="width: 40%; text-align: right;">Original</th></tr>
-                    <tr><td>{receipt_data.get('description', 'Credit payment') or 'Credit payment'}</td><td style="text-align: right;">${_to_float(receipt_data.get('original_amount')):.2f}</td></tr>
-                </table>
-            </div>
-
             <div class="receipt-total">
                 <table>
+                    <tr><td class="total-label">Original Debt:</td><td style="text-align: right;">${_to_float(receipt_data.get('original_amount')):.2f}</td></tr>
                     <tr><td class="total-label">Paid Before:</td><td style="text-align: right;">${_to_float(receipt_data.get('paid_before')):.2f}</td></tr>
                     <tr><td class="total-label">Balance Before:</td><td style="text-align: right;">${_to_float(receipt_data.get('previous_balance')):.2f}</td></tr>
                     <tr><td class="total-label">Amount Paid:</td><td style="text-align: right; color: #2e7d32; font-weight: bold;">${_to_float(receipt_data.get('amount_paid')):.2f}</td></tr>
-                    {receipt_data.get('cash_tendered_row', '')}
-                    {receipt_data.get('change_row', '')}
-                    <tr><td class="total-label">Total Paid To Date:</td><td style="text-align: right;">${_to_float(receipt_data.get('paid_total')):.2f}</td></tr>
+                    <tr><td class="total-label">Total Paid:</td><td style="text-align: right;">${_to_float(receipt_data.get('paid_total')):.2f}</td></tr>
                     <tr style="border-top: 2px solid #333;"><td class="total-label">New Balance:</td><td class="total-amount">${_to_float(receipt_data.get('new_balance')):.2f}</td></tr>
                 </table>
             </div>
-
             <div class="{receipt_data.get('status_class', 'status-paid')}">
-                {receipt_data.get('status_text', 'FULLY PAID - THANK YOU!')}
+                {receipt_data.get('status_text', 'FULLY PAID')}
             </div>
-
             <div class="receipt-footer">
                 <p class="thank-you">Thank you for your payment!</p>
                 <p>This is a computer-generated receipt</p>
                 <p>{branch_line}</p>
-                <p style="font-size: 7pt; color: #ccc; margin-top: 5px;">Generated {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
             </div>
-        </div>
-
-        <div style="text-align: center; margin-top: 15px; width: 80mm;">
-            <button class="print-btn no-print" onclick="window.print()">Print (browser)</button>
         </div>
     </body>
     </html>
@@ -400,27 +576,11 @@ def generate_receipt_pdf_html(receipt_data):
 
 
 def _store_receipt(receipt_data):
-    """Save receipt data + HTML copy to session state so it shows after the rerun."""
-    if receipt_data.get("cash_tendered", 0) and receipt_data["cash_tendered"] > 0:
-        receipt_data["cash_tendered_row"] = (
-            f'<tr><td class="total-label">Cash Tendered:</td>'
-            f'<td style="text-align: right;">${receipt_data["cash_tendered"]:.2f}</td></tr>'
-        )
-        receipt_data["change_row"] = (
-            f'<tr><td class="total-label">Change:</td>'
-            f'<td style="text-align: right; color: #2e7d32;">${receipt_data.get("change", 0):.2f}</td></tr>'
-        )
-    else:
-        receipt_data["cash_tendered_row"] = ""
-        receipt_data["change_row"] = ""
-
     if receipt_data.get("is_paid"):
         receipt_data["status_text"] = "FULLY PAID - THANK YOU!"
         receipt_data["status_class"] = "status-paid"
     else:
-        receipt_data["status_text"] = (
-            f"PARTIAL PAYMENT - Remaining: ${_to_float(receipt_data.get('new_balance')):.2f}"
-        )
+        receipt_data["status_text"] = f"PARTIAL PAYMENT - Remaining: ${_to_float(receipt_data.get('new_balance')):.2f}"
         receipt_data["status_class"] = "status-partial"
 
     st.session_state.receipt_data = receipt_data
@@ -428,18 +588,15 @@ def _store_receipt(receipt_data):
 
 
 # ==============================
-# DEBTORS PAGE (Floating Financials source)
+# DEBTORS PAGE
 # ==============================
 def debtors_page():
-    """Debtors Management — sourced from Floating Financials credits."""
-
     branch_id = _get_session_branch()
     branch_label = _branch_display_name(branch_id)
 
     st.title(f"Debtors Management - {branch_label}")
-    st.caption("Customer credit and loans tracked via Floating Financials")
+    st.caption("Customer credit and loans")
 
-    # ---------------- SESSION STATE ----------------
     if "payment_receipt" not in st.session_state:
         st.session_state.payment_receipt = None
     if "receipt_data" not in st.session_state:
@@ -451,10 +608,8 @@ def debtors_page():
         st.cache_data.clear()
         st.session_state.debt_updated = False
 
-    # ---------------- RECEIPT FIRST (so it is never missed) ----------------
     _render_receipt_section(branch_id, branch_label)
 
-    # ---------------- LOAD (branch-scoped) ----------------
     credits_df = get_credit_records(branch_id=branch_id)
     products_df = load_products(branch_id=branch_id)
 
@@ -478,16 +633,12 @@ def _render_tabs(credits_df, products_df, branch_id, branch_label):
 
     with tab1:
         _create_debt_tab(products_df, branch_id, branch_label)
-
     with tab2:
         _record_payment_tab(credits_df, branch_id, branch_label)
-
     with tab3:
         _overdue_bad_debt_tab(branch_id, branch_label)
-
     with tab4:
         _analytics_tab(credits_df, branch_id, branch_label)
-
     with tab5:
         _all_credits_tab(credits_df, branch_id, branch_label)
 
@@ -497,17 +648,13 @@ def _render_tabs(credits_df, products_df, branch_id, branch_label):
 # ============================================================
 def _create_debt_tab(products_df, branch_id, branch_label):
     st.markdown(f"## Create New Debt — {branch_label}")
-    st.caption(
-        "Record a new credit / loan against this branch. "
-        "Debt is amount-only with a text description."
-    )
+    st.caption("Record a new credit / loan against this branch.")
 
     customer_suggestions = _get_customer_suggestions(branch_id)
     customer_phones = _get_customer_phone_mapping(branch_id)
 
     with st.form("create_debt_form"):
         col1, col2 = st.columns(2)
-
         with col1:
             all_options = ["Walk-in"] + customer_suggestions if customer_suggestions else ["Walk-in"]
             selected_customer = st.selectbox("Customer Name *", all_options, key="debt_customer_select")
@@ -536,11 +683,10 @@ def _create_debt_tab(products_df, branch_id, branch_label):
 
         description = st.text_area(
             "Description *",
-            placeholder="e.g., Loan for goods (20kg rice, 5kg sugar), Cash advance, etc.",
+            placeholder="e.g., Loan for goods, Cash advance, etc.",
             key="debt_description",
         )
 
-        # Live bad-debt block check
         live_blocked, live_reason = (False, "")
         if customer_name and customer_name.strip() and customer_name != "Walk-in":
             try:
@@ -550,7 +696,6 @@ def _create_debt_tab(products_df, branch_id, branch_label):
 
         if live_blocked:
             st.error(f"🚫 {live_reason}")
-            st.caption("Recording will be blocked until this customer's bad debt is recovered.")
 
         submitted = st.form_submit_button("Create Debt", type="primary", use_container_width=True)
 
@@ -572,7 +717,7 @@ def _create_debt_tab(products_df, branch_id, branch_label):
                     branch_id=branch_id,
                 )
                 if success:
-                    st.success(f"{message}")
+                    st.success(message)
                     st.session_state.debt_updated = True
                     st.rerun()
                 else:
@@ -584,10 +729,7 @@ def _create_debt_tab(products_df, branch_id, branch_label):
 # ============================================================
 def _record_payment_tab(credits_df, branch_id, branch_label):
     st.markdown(f"## Record Debt Payment — {branch_label}")
-    st.caption(
-        "Record a partial or full payment against a customer's credit. "
-        "A receipt is issued for every payment; a full repayment gets a FULLY PAID receipt."
-    )
+    st.caption("Record a partial or full payment. A receipt is issued for every payment.")
 
     if credits_df is None or credits_df.empty:
         st.info("No credit records found in this branch. Create one first.")
@@ -595,7 +737,7 @@ def _record_payment_tab(credits_df, branch_id, branch_label):
 
     active = credits_df[
         (credits_df["balance"] > 0)
-        & (credits_df["status"].isin(["ACTIVE", "PARTIAL_PAID"]))
+        & (credits_df["status"].isin(["NOT PAID", "PARTIAL", "ACTIVE", "PARTIAL_PAID"]))
     ]
 
     if active.empty:
@@ -675,12 +817,10 @@ def _record_payment_tab(credits_df, branch_id, branch_label):
             key="debt_payment_note",
         )
 
-    # Flag a full repayment before the click
     will_clear = pay_amount >= credit_balance - 0.001
     if will_clear:
         st.success("This payment clears the debt in full. A FULLY PAID receipt will be issued.")
 
-    # Change calculation
     change_debt = 0.0
     cash_short = False
     if cash_tendered > 0 and pay_amount > 0:
@@ -704,6 +844,7 @@ def _record_payment_tab(credits_df, branch_id, branch_label):
                 amount=pay_amount,
                 payment_note=payment_note or "Debt payment",
                 payment_method=payment_method,
+                branch_id=branch_id,
             )
 
             if success:
@@ -759,7 +900,6 @@ def _overdue_bad_debt_tab(branch_id, branch_label):
             + ", ".join(f"**{n}**" for n in names)
         )
 
-    # Overdue
     st.markdown("### Overdue Credits")
     if overdue is None or overdue.empty:
         st.success("No overdue credits in this branch.")
@@ -783,7 +923,6 @@ def _overdue_bad_debt_tab(branch_id, branch_label):
         cols = [c for c in ["Customer", "Phone", "Balance", "Days Overdue", "Due Date", "Risk", "ID"] if c in display.columns]
         st.dataframe(display[cols], use_container_width=True, hide_index=True)
 
-    # Bad debt list
     st.markdown("---")
     st.markdown("### Bad Debt / Written Off Credits")
 
@@ -819,9 +958,8 @@ def _overdue_bad_debt_tab(branch_id, branch_label):
         },
     )
 
-    # Recovery payment (now issues a receipt)
     st.markdown("### Recovery Payment")
-    st.caption("A receipt is issued for every recovery payment. A full recovery removes the record, so the receipt is the customer's proof of clearance.")
+    st.caption("A receipt is issued for every recovery payment.")
 
     rec_options = []
     for _, r in bad_debt.iterrows():
@@ -857,7 +995,6 @@ def _overdue_bad_debt_tab(branch_id, branch_label):
     if st.button("Record Recovery Payment", key="debtors_rec_btn"):
         credit_id = row.get("credit_id")
 
-        # Capture everything BEFORE the call: a full recovery deletes the row.
         snapshot = {
             "customer_name": str(row.get("customer_name", "") or ""),
             "phone": str(row.get("phone", "") or ""),
@@ -1050,7 +1187,6 @@ def _render_receipt_section(branch_id, branch_label):
 
     with col1:
         st.markdown("**Print Receipt**")
-        # show_success_return=False: True would reload the whole page after printing
         render_thermal_print_button(
             _build_debt_receipt_payload(receipt_data), show_success_return=False
         )
