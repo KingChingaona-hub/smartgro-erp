@@ -78,7 +78,9 @@ ROLES = {
             "anomaly_detection", "automated_insights", "churn_prediction",
             "inventory_optimizer", "recommendation_engine",
             # FLOATING FINANCIALS
-            "floating_financials"
+            "floating_financials",
+            # ECOCASH (ADDED)
+            "ecocash", "ecocash_history"
         ],
         "description": "Can manage operations but not system settings",
         "mobile_access": True,
@@ -93,7 +95,9 @@ ROLES = {
             # ===== Cashier can now access debtors =====
             "debtors", "debtors_dashboard", "record_debt_payment",
             # FLOATING FINANCIALS
-            "floating_financials"
+            "floating_financials",
+            # ECOCASH (ADDED)
+            "ecocash", "ecocash_history"
         ],
         "description": "Can process sales and manage debtors",
         "mobile_access": True,
@@ -144,7 +148,11 @@ def can_access_feature(role, feature):
         "sales_history": ["cashier", "manager", "owner", "mobile_user"],
         "sales_dashboard": ["manager", "owner"],
         "returns_management": ["manager", "owner"],
-        
+
+        # ECOCASH (ADDED)
+        "ecocash": ["cashier", "manager", "owner"],
+        "ecocash_history": ["cashier", "manager", "owner"],
+
         # INVENTORY
         "inventory_view": ["cashier", "manager", "owner", "mobile_user"],
         "inventory_edit": ["manager", "owner"],

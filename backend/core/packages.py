@@ -26,6 +26,8 @@ _TIER_ADDITIONS = {
         "Debtors", "Debtors Dashboard",
         "Shift Management", "Documents",
         "User Management",
+        # ---- EcoCash (ADDED) — Bronze, visible to Cashier + Manager ----
+        "EcoCash Dashboard", "EcoCash Cash In / Cash Out", "EcoCash History",
     ],
     "Silver": [
         "Customer Dashboard", "Retention Dashboard", "Segmentation Dashboard",
@@ -71,6 +73,8 @@ CASHIER_MODULES = (
     "POS", "Sales History", "Barcode Scanner", "Customer Dashboard",
     "Floating Financials", "Debtors", "Debtors Dashboard",
     "Shift Management", "Documents",
+    # ---- EcoCash (ADDED) — Bronze cashier modules ----
+    "EcoCash Dashboard", "EcoCash Cash In / Cash Out", "EcoCash History",
 )
 
 # Owner of a NON head-office branch still needs these to administer their

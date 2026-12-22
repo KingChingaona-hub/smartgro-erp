@@ -91,7 +91,9 @@ from backend.core.db_adapter import (
     save_shifts,
     save_loyalty,
     save_branches,
-    generate_receipt_number
+    generate_receipt_number,
+    # ---- EcoCash (ADDED) ----
+    init_ecocash_tables,
 )
 
 from backend.core.auth import init_users, check_login, can_access_feature, get_user_permissions
@@ -169,6 +171,15 @@ from backend.modules.returns_management import returns_management_dashboard
 from backend.modules.shift_management import shift_management_page
 from backend.modules.settings_page import settings_page
 from backend.modules.welcome_page import welcome_page
+
+# ==============================
+# ECOCASH MODULE IMPORT (ADDED)
+# ==============================
+from backend.modules.ecocash import (
+    ecocash_dashboard_page,
+    ecocash_transaction_page,
+    ecocash_history_page,
+)
 
 # ==============================
 # FLOATING FINANCIALS IMPORT
@@ -280,6 +291,13 @@ try:
 except Exception as e:
     print(f"Error initializing users: {e}")
     st.error(f"User initialization error: {e}")
+
+# ---- EcoCash tables (ADDED) - never block boot if DB is slow ----
+try:
+    init_ecocash_tables()
+    print("EcoCash tables initialized")
+except Exception as e:
+    print(f"Error initializing EcoCash tables: {e}")
 
 # ==============================
 # SESSION DEFAULTS
@@ -537,6 +555,9 @@ PAGE_ROUTES = {
     "Documents": documents_page,
     "Duplicate Products": duplicate_products_page,
     "E-commerce Sync": ecommerce_sync_dashboard,
+    "EcoCash Dashboard": ecocash_dashboard_page,          # ADDED
+    "EcoCash Cash In / Cash Out": ecocash_transaction_page,  # ADDED
+    "EcoCash History": ecocash_history_page,              # ADDED
     "Expenses": expenses_page,
     "Expenses Dashboard": expenses_dashboard,
     "Financial Closing": financial_closing_dashboard,

@@ -6,6 +6,8 @@
 #   BRANCH OWNER      → (branch package modules) + User Management + Settings
 #   MANAGER           → (role permissions) ∩ (branch package modules)
 #   CASHIER           → (cashier base modules) ∩ (branch package modules)
+#
+# EcoCash: Bronze-tier modules, visible to Cashier and Manager (per business rule).
 
 import pandas as pd  # was missing: get_menu_badge_counts() uses pd.to_numeric
 import streamlit as st
@@ -86,6 +88,11 @@ def get_visible_modules(role, branch_package=None, branch_id=None):
         {"name": "Sales History", "permission": "sales_history"},
         {"name": "Sales Dashboard", "permission": "sales_dashboard"},
         {"name": "Returns & Refunds", "permission": "returns_management"},
+
+        # EcoCash (ADDED) — Bronze, Cashier + Manager
+        {"name": "EcoCash Dashboard", "permission": "ecocash"},
+        {"name": "EcoCash Cash In / Cash Out", "permission": "ecocash"},
+        {"name": "EcoCash History", "permission": "ecocash_history"},
 
         # Finance
         {"name": "Cash Dashboard", "permission": "cash_dashboard"},
@@ -230,6 +237,7 @@ def get_navigation_menu(role, branch_package=None):
     if role == "cashier":
         cashier_menu = {
             "Sales": ["POS", "Sales History"],
+            "EcoCash": ["EcoCash Dashboard", "EcoCash Cash In / Cash Out", "EcoCash History"],
             "Scanner": ["Barcode Scanner"],
             "Customers": ["Customer Dashboard"],
             "Credit": ["Debtors", "Debtors Dashboard"],
@@ -241,6 +249,7 @@ def get_navigation_menu(role, branch_package=None):
     # Category groupings for Manager and Owner
     categories = {
         "Sales": ["POS", "Sales Dashboard", "Sales History", "Returns & Refunds"],
+        "EcoCash": ["EcoCash Dashboard", "EcoCash Cash In / Cash Out", "EcoCash History"],
         "Stock": [
             "Stock Dashboard", "Inventory", "Barcode Generator",
             "Barcode Scanner", "Duplicate Products", "Inventory Optimizer",
@@ -306,6 +315,7 @@ def get_mobile_menu(role, branch_package=None):
     if role == "cashier":
         cashier_mobile = {
             "Sales": ["POS", "Sales History"],
+            "EcoCash": ["EcoCash Dashboard", "EcoCash Cash In / Cash Out", "EcoCash History"],
             "Scan": ["Barcode Scanner"],
             "Customers": ["Customer Dashboard"],
             "Credit": ["Debtors"],
@@ -317,6 +327,7 @@ def get_mobile_menu(role, branch_package=None):
     mobile_menu = {
         "Dashboard": ["Mobile Dashboard"],
         "Sales": ["POS", "Sales History", "Returns & Refunds"],
+        "EcoCash": ["EcoCash Dashboard", "EcoCash Cash In / Cash Out", "EcoCash History"],
         "Stock": ["Stock Dashboard", "Inventory", "Barcode Generator", "Barcode Scanner"],
         "Finance": [
             "Cash Dashboard", "P&L", "Financial Closing",
@@ -367,6 +378,7 @@ def get_mobile_navigation_html(role, current_page, branch_package=None):
     nav_items = [
         {"icon": "DB", "label": "Dashboard", "page": "Mobile Dashboard"},
         {"icon": "PS", "label": "POS", "page": "POS"},
+        {"icon": "EC", "label": "EcoCash", "page": "EcoCash Dashboard"},
         {"icon": "ST", "label": "Stock", "page": "Stock Dashboard"},
         {"icon": "SL", "label": "Sales", "page": "Sales Dashboard"},
         {"icon": "RT", "label": "Returns", "page": "Returns & Refunds"},

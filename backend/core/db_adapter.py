@@ -4674,6 +4674,445 @@ def init_users():
     from backend.core.auth import init_users as auth_init_users
     return auth_init_users()
 
+# ==============================
+# ECOCASH FUNCTIONS (ADDITIVE)
+# ==============================
+# Cash-In  => cash_in_float -= amount ; cash_out_float += amount
+# Cash-Out => cash_in_float += amount ; cash_out_float -= amount
+# Total float is preserved per transaction.
+# Two tables: ecocash_floats (per-branch balances), ecocash_transactions (ledger).
+
+ECOCASH_TRANSACTION_TYPES = ["Cash In", "Cash Out"]
+
+
+def init_ecocash_tables():
+    """Create EcoCash tables if they do not exist. Safe to call on every login."""
+    try:
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return False
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS ecocash_floats (
+                    branch_id        VARCHAR(20) PRIMARY KEY,
+                    cash_in_float    NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    cash_out_float   NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS ecocash_transactions (
+                    id                      VARCHAR(64) PRIMARY KEY,
+                    branch_id               VARCHAR(20) NOT NULL,
+                    transaction_date        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    customer_name           VARCHAR(150) NOT NULL,
+                    id_number               VARCHAR(80)  NOT NULL,
+                    phone_number            VARCHAR(40)  NOT NULL,
+                    transaction_type        VARCHAR(20)  NOT NULL,
+                    amount                  NUMERIC(14,2) NOT NULL,
+                    commission              NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    cash_in_float_after     NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    cash_out_float_after    NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    total_float_after       NUMERIC(14,2) NOT NULL DEFAULT 0,
+                    processed_by            VARCHAR(80)  DEFAULT '',
+                    notes                   TEXT         DEFAULT '',
+                    status                  VARCHAR(20)  NOT NULL DEFAULT 'Completed'
+                )
+            """)
+
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_ecocash_tx_branch_date
+                ON ecocash_transactions (branch_id, transaction_date DESC)
+            """)
+
+            conn.commit()
+            return True
+    except Exception as e:
+        print(f"[ecocash] init_ecocash_tables error: {e}")
+        return False
+
+
+def _ecocash_float_row(branch_id):
+    """Return current floats for a branch as a dict, creating the row if missing."""
+    branch_id = str(branch_id).strip().upper()
+    try:
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return None
+            cur.execute(
+                "SELECT cash_in_float, cash_out_float FROM ecocash_floats WHERE branch_id = %s",
+                (branch_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    "INSERT INTO ecocash_floats (branch_id, cash_in_float, cash_out_float) "
+                    "VALUES (%s, 0, 0) ON CONFLICT (branch_id) DO NOTHING",
+                    (branch_id,),
+                )
+                conn.commit()
+                return {"cash_in_float": 0.0, "cash_out_float": 0.0}
+            return {
+                "cash_in_float": to_float(row.get("cash_in_float", 0)),
+                "cash_out_float": to_float(row.get("cash_out_float", 0)),
+            }
+    except Exception as e:
+        print(f"[ecocash] _ecocash_float_row error: {e}")
+        return None
+
+
+@_cached(ttl=5)
+def _load_ecocash_floats_cached(branch_id):
+    return _ecocash_float_row(branch_id)
+
+
+def load_ecocash_floats(branch_id=None):
+    """Return {'cash_in_float': x, 'cash_out_float': y, 'total_float': x+y}."""
+    if branch_id is None:
+        branch_id = get_current_branch()
+    row = _load_ecocash_floats_cached(str(branch_id))
+    if row is None:
+        return {"cash_in_float": 0.0, "cash_out_float": 0.0, "total_float": 0.0}
+    row["total_float"] = row["cash_in_float"] + row["cash_out_float"]
+    return row
+
+
+def set_ecocash_floats(cash_in_float, cash_out_float, branch_id=None):
+    """Manually set opening floats for a branch (owner/manager only)."""
+    if branch_id is None:
+        branch_id = get_current_branch()
+    branch_id = str(branch_id).strip().upper()
+    try:
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return False
+            cur.execute("""
+                INSERT INTO ecocash_floats (branch_id, cash_in_float, cash_out_float, updated_at)
+                VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (branch_id) DO UPDATE SET
+                    cash_in_float  = EXCLUDED.cash_in_float,
+                    cash_out_float = EXCLUDED.cash_out_float,
+                    updated_at     = CURRENT_TIMESTAMP
+            """, (branch_id, float(cash_in_float), float(cash_out_float)))
+            conn.commit()
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+            return True
+    except Exception as e:
+        print(f"[ecocash] set_ecocash_floats error: {e}")
+        return False
+
+
+def _load_ecocash_transactions_impl(branch_id, date_from, date_to, transaction_type, search):
+    query = "SELECT * FROM ecocash_transactions WHERE branch_id = %s"
+    params = [branch_id]
+
+    if date_from:
+        query += " AND transaction_date >= %s"
+        params.append(date_from)
+    if date_to:
+        query += " AND transaction_date <= %s"
+        params.append(date_to)
+    if transaction_type:
+        query += " AND transaction_type = %s"
+        params.append(transaction_type)
+    if search:
+        query += " AND (customer_name ILIKE %s OR phone_number ILIKE %s OR id_number ILIKE %s)"
+        like = f"%{search}%"
+        params.extend([like, like, like])
+
+    query += " ORDER BY transaction_date DESC"
+
+    try:
+        with get_db_cursor() as (cur, conn):
+            if cur is None:
+                return pd.DataFrame()
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            if rows:
+                df = pd.DataFrame(rows)
+                if "transaction_date" in df.columns:
+                    df["transaction_date"] = pd.to_datetime(df["transaction_date"], errors="coerce")
+                for c in ["amount", "commission", "cash_in_float_after",
+                          "cash_out_float_after", "total_float_after"]:
+                    if c in df.columns:
+                        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+                return _enforce_branch(df, branch_id)
+            return pd.DataFrame()
+    except Exception as e:
+        print(f"[ecocash] load transactions error: {e}")
+        return pd.DataFrame()
+
+
+@_cached(ttl=10)
+def _load_ecocash_transactions_cached(branch_id, date_from, date_to, transaction_type, search):
+    return _load_ecocash_transactions_impl(branch_id, date_from, date_to, transaction_type, search)
+
+
+def load_ecocash_transactions(branch_id=None, date_from=None, date_to=None,
+                              transaction_type=None, search=None):
+    if branch_id is None:
+        branch_id = get_current_branch()
+    return _load_ecocash_transactions_cached(
+        str(branch_id), date_from, date_to, transaction_type, search
+    )
+
+
+def record_ecocash_transaction(customer_name, id_number, phone_number, amount,
+                               transaction_type, commission=0.0, notes="",
+                               processed_by="", branch_id=None):
+    """
+    Atomically record a Cash-In or Cash-Out and update the branch floats.
+
+    Cash-In : cash_in_float -= amount ; cash_out_float += amount
+    Cash-Out: cash_in_float += amount ; cash_out_float -= amount
+
+    Returns (success: bool, message: str, result: dict|None).
+    Blocks the transaction if it would make either float negative.
+    """
+    if branch_id is None:
+        branch_id = get_current_branch()
+    branch_id = str(branch_id).strip().upper()
+
+    # ---- validation ----
+    customer_name = str(customer_name or "").strip()
+    id_number = str(id_number or "").strip()
+    phone_number = str(phone_number or "").strip()
+
+    if not customer_name:
+        return False, "Customer name is required.", None
+    if not id_number:
+        return False, "ID number is required.", None
+    if not phone_number:
+        return False, "Phone number is required.", None
+    if transaction_type not in ECOCASH_TRANSACTION_TYPES:
+        return False, f"Transaction type must be one of {ECOCASH_TRANSACTION_TYPES}.", None
+
+    try:
+        amount = float(amount)
+    except (TypeError, ValueError):
+        return False, "Amount must be a number.", None
+    if amount <= 0:
+        return False, "Amount must be greater than 0.", None
+
+    try:
+        commission = float(commission or 0)
+    except (TypeError, ValueError):
+        commission = 0.0
+
+    try:
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return False, "Database connection failed.", None
+
+            # Lock the float row for this branch so concurrent transactions serialize.
+            cur.execute(
+                "SELECT cash_in_float, cash_out_float FROM ecocash_floats "
+                "WHERE branch_id = %s FOR UPDATE",
+                (branch_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    "INSERT INTO ecocash_floats (branch_id, cash_in_float, cash_out_float) "
+                    "VALUES (%s, 0, 0) ON CONFLICT (branch_id) DO NOTHING",
+                    (branch_id,),
+                )
+                conn.commit()
+                cur.execute(
+                    "SELECT cash_in_float, cash_out_float FROM ecocash_floats "
+                    "WHERE branch_id = %s FOR UPDATE",
+                    (branch_id,),
+                )
+                row = cur.fetchone()
+
+            cash_in = to_float(row.get("cash_in_float", 0))
+            cash_out = to_float(row.get("cash_out_float", 0))
+
+            if transaction_type == "Cash In":
+                new_cash_in = cash_in - amount
+                new_cash_out = cash_out + amount
+                if new_cash_in < 0:
+                    return (False,
+                            f"Insufficient Cash-In float. Available: {cash_in:,.2f}, "
+                            f"needed: {amount:,.2f}.", None)
+            else:  # Cash Out
+                new_cash_in = cash_in + amount
+                new_cash_out = cash_out - amount
+                if new_cash_out < 0:
+                    return (False,
+                            f"Insufficient Cash-Out float (physical cash). Available: "
+                            f"{cash_out:,.2f}, needed: {amount:,.2f}.", None)
+
+            new_total = new_cash_in + new_cash_out
+            tx_id = f"ECO_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
+            now = datetime.now()
+
+            cur.execute("""
+                INSERT INTO ecocash_transactions (
+                    id, branch_id, transaction_date, customer_name, id_number,
+                    phone_number, transaction_type, amount, commission,
+                    cash_in_float_after, cash_out_float_after, total_float_after,
+                    processed_by, notes, status
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (
+                tx_id, branch_id, now, customer_name, id_number,
+                phone_number, transaction_type, amount, commission,
+                new_cash_in, new_cash_out, new_total,
+                str(processed_by or ""), str(notes or ""), "Completed",
+            ))
+
+            cur.execute(
+                "UPDATE ecocash_floats SET cash_in_float = %s, cash_out_float = %s, "
+                "updated_at = CURRENT_TIMESTAMP WHERE branch_id = %s",
+                (new_cash_in, new_cash_out, branch_id),
+            )
+
+            conn.commit()
+
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+
+            return True, f"{transaction_type} of {amount:,.2f} recorded.", {
+                "id": tx_id,
+                "transaction_type": transaction_type,
+                "amount": amount,
+                "cash_in_float": new_cash_in,
+                "cash_out_float": new_cash_out,
+                "total_float": new_total,
+            }
+    except Exception as e:
+        print(f"[ecocash] record_ecocash_transaction error: {e}")
+        import traceback
+        traceback.print_exc()
+        return False, f"Error recording transaction: {e}", None
+
+
+def reverse_ecocash_transaction(tx_id, branch_id=None, processed_by=""):
+    """
+    Reverse a completed transaction (additive: keeps the original row,
+    inserts a compensating 'Reversed' entry and flips the float effect back).
+    """
+    if branch_id is None:
+        branch_id = get_current_branch()
+    branch_id = str(branch_id).strip().upper()
+
+    try:
+        with get_db_cursor() as (cur, conn):
+            if cur is None or conn is None:
+                return False, "Database connection failed."
+
+            cur.execute(
+                "SELECT * FROM ecocash_transactions WHERE id = %s AND branch_id = %s",
+                (tx_id, branch_id),
+            )
+            tx = cur.fetchone()
+            if tx is None:
+                return False, "Transaction not found."
+            if tx.get("status") == "Reversed":
+                return False, "Transaction is already reversed."
+
+            amount = to_float(tx.get("amount", 0))
+            ttype = tx.get("transaction_type", "")
+
+            # Lock floats
+            cur.execute(
+                "SELECT cash_in_float, cash_out_float FROM ecocash_floats "
+                "WHERE branch_id = %s FOR UPDATE",
+                (branch_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return False, "Float record missing."
+            cash_in = to_float(row.get("cash_in_float", 0))
+            cash_out = to_float(row.get("cash_out_float", 0))
+
+            # Reverse: flip the original effect
+            if ttype == "Cash In":
+                cash_in += amount
+                cash_out -= amount
+                if cash_out < 0:
+                    return False, "Cannot reverse: Cash-Out float would go negative."
+            else:
+                cash_in -= amount
+                cash_out += amount
+                if cash_in < 0:
+                    return False, "Cannot reverse: Cash-In float would go negative."
+
+            cur.execute(
+                "UPDATE ecocash_transactions SET status = 'Reversed' WHERE id = %s",
+                (tx_id,),
+            )
+            cur.execute(
+                "UPDATE ecocash_floats SET cash_in_float = %s, cash_out_float = %s, "
+                "updated_at = CURRENT_TIMESTAMP WHERE branch_id = %s",
+                (cash_in, cash_out, branch_id),
+            )
+            conn.commit()
+
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+            return True, f"Transaction {tx_id} reversed. Floats restored."
+    except Exception as e:
+        print(f"[ecocash] reverse_ecocash_transaction error: {e}")
+        return False, f"Error reversing transaction: {e}"
+
+
+def get_ecocash_summary(branch_id=None):
+    """Totals for dashboard header."""
+    if branch_id is None:
+        branch_id = get_current_branch()
+    floats = load_ecocash_floats(branch_id)
+    df = load_ecocash_transactions(branch_id=branch_id)
+    if df.empty:
+        return {
+            "cash_in_float": floats["cash_in_float"],
+            "cash_out_float": floats["cash_out_float"],
+            "total_float": floats["total_float"],
+            "total_cash_in": 0.0,
+            "total_cash_out": 0.0,
+            "tx_count": 0,
+            "today_cash_in": 0.0,
+            "today_cash_out": 0.0,
+            "today_count": 0,
+        }
+    df = df[df.get("status", "Completed") != "Reversed"] if "status" in df.columns else df
+    amounts = pd.to_numeric(df.get("amount", 0), errors="coerce").fillna(0)
+    types = df.get("transaction_type", pd.Series([""] * len(df)))
+    total_in = amounts[types == "Cash In"].sum()
+    total_out = amounts[types == "Cash Out"].sum()
+
+    today_in = today_out = 0.0
+    today_count = 0
+    if "transaction_date" in df.columns:
+        today = pd.Timestamp.now().date()
+        mask = df["transaction_date"].dt.date == today
+        today_df = df[mask]
+        today_amounts = pd.to_numeric(today_df.get("amount", 0), errors="coerce").fillna(0)
+        today_types = today_df.get("transaction_type", pd.Series([""] * len(today_df)))
+        today_in = today_amounts[today_types == "Cash In"].sum()
+        today_out = today_amounts[today_types == "Cash Out"].sum()
+        today_count = len(today_df)
+
+    return {
+        "cash_in_float": floats["cash_in_float"],
+        "cash_out_float": floats["cash_out_float"],
+        "total_float": floats["total_float"],
+        "total_cash_in": float(total_in),
+        "total_cash_out": float(total_out),
+        "tx_count": int(len(df)),
+        "today_cash_in": float(today_in),
+        "today_cash_out": float(today_out),
+        "today_count": int(today_count),
+    }
+
 
 # ==============================
 # BATCH CHECKOUT
@@ -4993,5 +5432,14 @@ __all__ = [
     "sync_products_to_all_branches", "copy_products_to_branch",
     "get_customer_retention", "get_retention_rate", "get_repeat_customer_rate",
     "get_customer_segments", "get_segment_summary", "get_marketing_targets",
-    "get_customer_lifecycle", "get_customer_actions"
+    "get_customer_lifecycle", "get_customer_actions",
+
+    # ---- EcoCash (ADDED) ----
+    "ECOCASH_TRANSACTION_TYPES",
+    "init_ecocash_tables",
+    "load_ecocash_floats", "set_ecocash_floats",
+    "load_ecocash_transactions",
+    "record_ecocash_transaction",
+    "reverse_ecocash_transaction",
+    "get_ecocash_summary",
 ]
