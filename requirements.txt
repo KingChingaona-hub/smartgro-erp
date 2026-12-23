@@ -1,46 +1,5 @@
-# Core Database
-psycopg2-binary==2.9.10
-sqlalchemy==2.0.35
-python-dotenv==1.0.1
-
-# Data Processing
-pandas
-numpy
-
-# Web Framework (pinned to fix Community Cloud crash)
 streamlit==1.59.2
 pyarrow<25.0.0
-
-# Authentication
-python-jose==3.3.0
-passlib==1.7.4
-bcrypt==4.1.0
-python-multipart==0.0.9
-
-# Utilities
-pydantic>=2.5.0
-pydantic-settings>=2.1.0
-
-# Data Visualization
-plotly>=5.18.0
-matplotlib>=3.8.0
-
-# Image & Document Processing
-Pillow>=10.1.0
-openpyxl>=3.1.2
-reportlab>=4.2.0
-qrcode>=7.4.2
-
-# API & File Handling
-requests>=2.31.0
-python-magic>=0.4.27
-
-# Machine Learning
-scikit-learn>=1.4.0
-
-# HTML Sanitization
-bleach>=6.1.0
-
-# Required for setup
-setuptools>=68.0.0
-wheel>=0.41.0
+psycopg2-binary==2.9.10
+pandas
+numpy
