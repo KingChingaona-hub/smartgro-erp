@@ -9,6 +9,7 @@ runOnSave = false
 maxUploadSize = 200
 
 # Disable file watcher to prevent auto-refresh
+# This is the key setting to stop auto-refresh
 fileWatcherType = "none"
 
 # Enable CORS for production
@@ -34,15 +35,26 @@ serverAddress = "smartgro.streamlit.app"
 # ==============================
 [theme]
 # Set to "light", "dark", or "auto" (follows system preference)
+# Using "auto" allows users to use their system preference
 base = "auto"
+
+# Optional: Customize colors (leave commented for Streamlit defaults)
+# These are the default Streamlit colors - uncomment to customize
+# primaryColor = "#FF4B4B"
+# backgroundColor = "#FFFFFF"
+# secondaryBackgroundColor = "#F0F2F6"
+# textColor = "#262730"
+# font = "sans serif"
 
 [runner]
 # Disable magic - use explicit commands only
 magicEnabled = false
 
+# Disable auto-reload on file changes
 [watchdog]
 watchdog = false
 
+# Disable auto-reload in production
 [logger]
 level = "warning"
 
@@ -52,3 +64,6 @@ level = "warning"
 [ui]
 # Hide the default Streamlit toolbar
 # hideTopBar = true  # Uncomment to hide toolbar
+
+# Default theme for new users
+# This will be overridden by user's system preference if base = "auto"
