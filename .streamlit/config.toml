@@ -2,53 +2,24 @@
 # This file configures Streamlit behavior for production
 
 [server]
-# Disable auto-reload in production
 runOnSave = false
-
-# Maximum upload size (200 MB)
 maxUploadSize = 200
-
-# Disable file watcher to prevent auto-refresh
 fileWatcherType = "none"
-
-# Enable CORS for production
 enableCORS = false
-
-# Enable XSRF protection for security
 enableXsrfProtection = true
-
-# Keep sessions alive after a mobile WebSocket disconnect.
-# Default is 120 seconds. Set to 3600 (60 minutes) so switching to
-# WhatsApp / a phone call and coming back does not force a re-login.
 disconnectedSessionTTL = 3600
 
 [browser]
-# Disable gather usage stats for privacy
 gatherUsageStats = false
-
-# Set browser tab name
 serverAddress = "smartgro.streamlit.app"
 
-# ==============================
-# THEME CONFIGURATION - STREAMLIT NATIVE
-# ==============================
 [theme]
-# Set to "light", "dark", or "auto" (follows system preference)
-base = "auto"
+# Must be "light" or "dark" (or a path/URL to a theme TOML file).
+# "auto" is NOT valid and causes FileNotFoundError at startup.
+base = "light"
 
 [runner]
-# Disable magic - use explicit commands only
 magicEnabled = false
-
-[watchdog]
-watchdog = false
 
 [logger]
 level = "warning"
-
-# ==============================
-# UI CONFIGURATION
-# ==============================
-[ui]
-# Hide the default Streamlit toolbar
-# hideTopBar = true  # Uncomment to hide toolbar
