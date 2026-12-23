@@ -15,7 +15,7 @@ pyarrow<25.0.0
 python-jose==3.3.0
 passlib==1.7.4
 bcrypt==4.1.0
-python-multipart>=0.0.10
+python-multipart==0.0.9
 
 # Utilities
 pydantic>=2.5.0
