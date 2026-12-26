@@ -12,13 +12,19 @@
 #   - All shift start/end calls pass branch_id and branch_name resolved from
 #     the branches table (never from stale session state).
 #
-# ADDED (this revision):
+# ADDED (previous revision):
 #   - Shift history now has Month / Year / Date filters.
 #   - Per-month and per-year summary totals.
 #   - Per-branch, per-year shift sequence number that resets at the start
 #     of a new calendar year (history is preserved, only the number resets).
 #     The number is derived from the existing start_time column — no schema
 #     change required.
+#
+# ADDED (this revision):
+#   - "total_profit" column in shift history + period summary.
+#   - Rectangular block layout for the Shift History section:
+#     filter row -> 2x4 metric block -> full-width detail table ->
+#     full-width monthly summary table.
 
 import streamlit as st
 import pandas as pd
@@ -302,6 +308,12 @@ def _prepare_shift_history(shifts_df, branch_id):
     else:
         df["_seq_in_year"] = range(1, len(df) + 1)
 
+    # Normalise profit column (if present)
+    if "profit" in df.columns:
+        df["profit"] = pd.to_numeric(df["profit"], errors="coerce").fillna(0)
+    else:
+        df["profit"] = 0.0
+
     return df
 
 
@@ -315,6 +327,7 @@ def _shift_summary(df):
             "cash_sales": 0.0,
             "credit_sales": 0.0,
             "revenue": 0.0,
+            "profit": 0.0,
             "variance": 0.0,
             "active": 0,
         }
@@ -339,6 +352,7 @@ def _shift_summary(df):
         "cash_sales": _sum("cash_sales"),
         "credit_sales": _sum("credit_sales"),
         "revenue": _sum("cash_sales") + _sum("credit_sales"),
+        "profit": _sum("profit"),
         "variance": _sum("variance"),
         "active": active,
     }
@@ -350,7 +364,8 @@ def _monthly_shift_table(df):
         return pd.DataFrame()
 
     working = df.copy()
-    for col in ["opening_cash", "closing_cash", "cash_sales", "credit_sales", "variance"]:
+    for col in ["opening_cash", "closing_cash", "cash_sales",
+                "credit_sales", "profit", "variance"]:
         if col in working.columns:
             working[col] = pd.to_numeric(working[col], errors="coerce").fillna(0)
         else:
@@ -365,6 +380,7 @@ def _monthly_shift_table(df):
             closing_cash=("closing_cash", "sum"),
             cash_sales=("cash_sales", "sum"),
             credit_sales=("credit_sales", "sum"),
+            profit=("profit", "sum"),
             variance=("variance", "sum"),
         )
         .reset_index()
@@ -383,7 +399,7 @@ def _monthly_shift_table(df):
 
     return grouped[
         ["period", "shifts", "opening_cash", "closing_cash",
-         "cash_sales", "credit_sales", "revenue", "variance"]
+         "cash_sales", "credit_sales", "revenue", "profit", "variance"]
     ]
 
 
@@ -428,7 +444,6 @@ def cash_dashboard():
     with tab1:
         st.markdown("## Shift Management")
 
-        # Authoritative OPEN shift for THIS branch, straight from the DB.
         open_shift = _query_open_shift_for_branch(user_branch)
         is_shift_active = open_shift is not None
 
@@ -457,7 +472,6 @@ def cash_dashboard():
                 else:
                     st.markdown("### Start New Shift")
 
-                    # Resolve shift names for THIS branch
                     branch_shift_names = []
                     if _HAS_SHIFT_DEFS:
                         try:
@@ -660,7 +674,7 @@ def cash_dashboard():
                             else:
                                 st.error(f"Failed to close shift: {result}")
 
-        # ---------- SHIFT HISTORY (WITH FILTERS + SUMMARY) ----------
+        # ---------- SHIFT HISTORY (RECTANGULAR BLOCK LAYOUT) ----------
         st.markdown("---")
         st.markdown(f"### Shift History — {branch_name} ({user_branch})")
 
@@ -670,35 +684,35 @@ def cash_dashboard():
         if prepared.empty:
             st.info(f"No shift records found for {branch_name} ({user_branch})")
         else:
-            # ---- FILTERS (ADDED) ----
-            f1, f2, f3 = st.columns([1, 1, 2])
+            # ---- ROW 1: FILTERS ----
+            with st.container():
+                f1, f2, f3 = st.columns([1, 1, 2])
+                years = sorted(
+                    [int(y) for y in prepared["_start_year"].dropna().unique()],
+                    reverse=True,
+                )
+                months = list(range(1, 13))
 
-            years = sorted(
-                [int(y) for y in prepared["_start_year"].dropna().unique()],
-                reverse=True,
-            )
-            months = list(range(1, 13))
-
-            with f1:
-                year_choice = st.selectbox(
-                    "Year",
-                    ["All"] + years,
-                    index=0,
-                    key=f"cd_hist_year_{user_branch}",
-                )
-            with f2:
-                month_choice = st.selectbox(
-                    "Month",
-                    ["All"] + [f"{m:02d}" for m in months],
-                    index=0,
-                    key=f"cd_hist_month_{user_branch}",
-                )
-            with f3:
-                date_search = st.date_input(
-                    "Specific Date (optional)",
-                    value=None,
-                    key=f"cd_hist_date_{user_branch}",
-                )
+                with f1:
+                    year_choice = st.selectbox(
+                        "Year",
+                        ["All"] + years,
+                        index=0,
+                        key=f"cd_hist_year_{user_branch}",
+                    )
+                with f2:
+                    month_choice = st.selectbox(
+                        "Month",
+                        ["All"] + [f"{m:02d}" for m in months],
+                        index=0,
+                        key=f"cd_hist_month_{user_branch}",
+                    )
+                with f3:
+                    date_search = st.date_input(
+                        "Specific Date (optional)",
+                        value=None,
+                        key=f"cd_hist_date_{user_branch}",
+                    )
 
             filtered = prepared.copy()
             if year_choice != "All":
@@ -710,66 +724,76 @@ def cash_dashboard():
                     filtered["start_time"].dt.date == pd.Timestamp(date_search).date()
                 ]
 
-            # ---- SUMMARY FOR THE FILTERED PERIOD ----
             summary = _shift_summary(filtered)
 
-            s1, s2, s3, s4 = st.columns(4)
-            with s1:
-                st.metric("Shifts in Period", summary["shifts"])
-            with s2:
-                st.metric("Cash Sales", f"${summary['cash_sales']:,.2f}")
-            with s3:
-                st.metric("Credit Sales", f"${summary['credit_sales']:,.2f}")
-            with s4:
-                st.metric("Total Revenue", f"${summary['revenue']:,.2f}")
+            # ---- ROW 2: 2x4 METRIC BLOCK (RECTANGULAR) ----
+            with st.container(border=True):
+                st.markdown("**Period Summary**")
+                r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+                with r1c1:
+                    st.metric("Shifts in Period", summary["shifts"])
+                with r1c2:
+                    st.metric("Cash Sales", f"${summary['cash_sales']:,.2f}")
+                with r1c3:
+                    st.metric("Credit Sales", f"${summary['credit_sales']:,.2f}")
+                with r1c4:
+                    st.metric("Total Revenue", f"${summary['revenue']:,.2f}")
 
-            s5, s6, s7 = st.columns(3)
-            with s5:
-                st.metric("Opening Cash (sum)", f"${summary['opening_cash']:,.2f}")
-            with s6:
-                st.metric("Closing Cash (sum)", f"${summary['closing_cash']:,.2f}")
-            with s7:
-                var = summary["variance"]
-                if abs(var) > 5:
-                    st.metric("Variance", f"${var:,.2f}", delta_color="inverse")
-                else:
-                    st.metric("Variance", f"${var:,.2f}")
+                r2c1, r2c2, r2c3, r2c4 = st.columns(4)
+                with r2c1:
+                    st.metric("Opening Cash (sum)", f"${summary['opening_cash']:,.2f}")
+                with r2c2:
+                    st.metric("Closing Cash (sum)", f"${summary['closing_cash']:,.2f}")
+                with r2c3:
+                    var = summary["variance"]
+                    if abs(var) > 5:
+                        st.metric("Variance", f"${var:,.2f}", delta_color="inverse")
+                    else:
+                        st.metric("Variance", f"${var:,.2f}")
+                with r2c4:
+                    st.metric("Total Profit", f"${summary['profit']:,.2f}")
 
-            # ---- DETAIL TABLE (with per-year sequence number) ----
-            st.markdown("#### Shift Records")
-            display_cols = [
-                "_seq_in_year", "shift_id", "shift_name", "cashier_name",
-                "start_time", "end_time", "opening_cash", "closing_cash",
-                "cash_sales", "variance", "status",
-            ]
-            available_cols = [c for c in display_cols if c in filtered.columns]
-            display_shifts = (
-                filtered[available_cols]
-                .sort_values("start_time", ascending=False)
-                .head(50)
-                .copy()
-            )
-
-            if "_seq_in_year" in display_shifts.columns:
-                display_shifts = display_shifts.rename(
-                    columns={"_seq_in_year": "shift_no (this year)"}
+            # ---- ROW 3: FULL-WIDTH DETAIL TABLE ----
+            with st.container(border=True):
+                st.markdown("**Shift Records**")
+                display_cols = [
+                    "_seq_in_year", "shift_id", "shift_name", "cashier_name",
+                    "start_time", "end_time", "opening_cash", "closing_cash",
+                    "cash_sales", "credit_sales", "profit", "variance", "status",
+                ]
+                available_cols = [c for c in display_cols if c in filtered.columns]
+                display_shifts = (
+                    filtered[available_cols]
+                    .sort_values("start_time", ascending=False)
+                    .head(100)
+                    .copy()
                 )
 
-            for col in ["start_time", "end_time"]:
-                if col in display_shifts.columns:
-                    display_shifts[col] = pd.to_datetime(
-                        display_shifts[col], errors="coerce"
-                    ).dt.strftime("%Y-%m-%d %H:%M")
+                if "_seq_in_year" in display_shifts.columns:
+                    display_shifts = display_shifts.rename(
+                        columns={"_seq_in_year": "shift_no (this year)"}
+                    )
+                if "profit" in display_shifts.columns:
+                    display_shifts = display_shifts.rename(
+                        columns={"profit": "total_profit"}
+                    )
 
-            st.dataframe(display_shifts, use_container_width=True, hide_index=True)
+                for col in ["start_time", "end_time"]:
+                    if col in display_shifts.columns:
+                        display_shifts[col] = pd.to_datetime(
+                            display_shifts[col], errors="coerce"
+                        ).dt.strftime("%Y-%m-%d %H:%M")
 
-            # ---- MONTHLY SUMMARY TABLE (ADDED) ----
-            st.markdown("#### Monthly Summary")
-            monthly = _monthly_shift_table(filtered)
-            if not monthly.empty:
-                st.dataframe(monthly, use_container_width=True, hide_index=True)
-            else:
-                st.info("No monthly totals for the selected filters.")
+                st.dataframe(display_shifts, use_container_width=True, hide_index=True)
+
+            # ---- ROW 4: FULL-WIDTH MONTHLY SUMMARY ----
+            with st.container(border=True):
+                st.markdown("**Monthly Summary**")
+                monthly = _monthly_shift_table(filtered)
+                if not monthly.empty:
+                    st.dataframe(monthly, use_container_width=True, hide_index=True)
+                else:
+                    st.info("No monthly totals for the selected filters.")
 
     # ==============================
     # TAB 2: TODAY'S REPORT
