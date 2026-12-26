@@ -14,11 +14,13 @@
 #
 # ADDED (this revision):
 #   - Real profit computed directly from the `sales.profit` column,
-#     scoped exactly by `sales.shift_id` (with a sale_date fallback).
-#     Used by end_shift(), update_shift_stats() and get_shift_summary().
-#     The `profit` argument to end_shift() is now a fallback only.
+#     scoped ONLY by exact `sales.shift_id` match.
+#   - The sale_date fallback was REMOVED: it was summing every sale in the
+#     branch since a shift's start_time, producing massively inflated
+#     cumulative profit figures (e.g. ~$1M instead of ~$15k).
 #   - Multi-line receipts: sum ALL line profits (no receipt_no dedup),
 #     because each sales row is a distinct line item with its own profit.
+#   - The `profit` argument to end_shift() is a fallback only.
 
 import pandas as pd
 import streamlit as st
@@ -186,27 +188,28 @@ def _find_open_shift_direct(branch_id):
 
 
 # ==============================
-# REAL PROFIT FROM SALES  (corrected to actual schema)
+# REAL PROFIT FROM SALES  (exact shift_id scope only)
 # ==============================
 def _compute_shift_real_profit(shift_id=None, branch_id=None,
                                start_time=None, end_time=None):
     """
     Real profit for a shift, taken directly from the `sales` table.
 
-    The sales table stores a per-row `profit` column (total - cost at sale
-    time) and a `shift_id` column, so profit is scoped exactly to the shift:
-
-        profit = SUM(profit) for all sales rows with this shift_id
-
-    Falls back to a sale_date window only if the shift_id filter returns
-    nothing (e.g. legacy rows written before shift_id was populated).
+    Scope is EXACT: only sales rows whose `shift_id` equals the given
+    shift_id are summed. There is NO time-window fallback — the previous
+    fallback summed every sale in the branch since start_time, producing
+    massively inflated cumulative profit figures.
 
     Each sales row is a distinct line item with its own profit, so all rows
     are summed — a multi-line receipt contributes one profit per line.
-    Returns 0.0 on any failure.
+
+    Returns 0.0 if shift_id is missing, if no rows match, or on any error.
     """
     if branch_id is None:
         branch_id = _get_session_branch()
+
+    if not shift_id:
+        return 0.0
 
     try:
         with get_db_cursor() as (cur, conn):
@@ -223,49 +226,16 @@ def _compute_shift_real_profit(shift_id=None, branch_id=None,
             if not cols:
                 return 0.0
 
-            has_profit = "profit" in cols
-            has_shift_id = "shift_id" in cols
-            has_receipt = "receipt_no" in cols
-            has_date = "sale_date" in cols
-
-            if not has_profit:
+            if "profit" not in cols or "shift_id" not in cols:
                 return 0.0
 
-            select_parts = ["profit"]
-            if has_receipt:
-                select_parts.append("receipt_no")
-            if has_shift_id:
-                select_parts.append("shift_id")
-            if has_date:
-                select_parts.append("sale_date")
-
-            # ---- Pass 1: exact scope by shift_id ----
-            rows = []
-            if shift_id and has_shift_id:
-                cur.execute(
-                    "SELECT " + ", ".join(select_parts) + " FROM sales "
-                    "WHERE UPPER(TRIM(branch_id)) = UPPER(TRIM(%s)) "
-                    "  AND shift_id = %s",
-                    (branch_id, str(shift_id)),
-                )
-                rows = cur.fetchall() or []
-
-            # ---- Pass 2: fallback to sale_date window ----
-            if not rows and start_time and has_date:
-                query = (
-                    "SELECT " + ", ".join(select_parts) + " FROM sales "
-                    "WHERE UPPER(TRIM(branch_id)) = UPPER(TRIM(%s)) "
-                    "  AND sale_date >= %s"
-                )
-                params = [branch_id, start_time]
-                if end_time:
-                    query += " AND sale_date <= %s"
-                    params.append(end_time)
-                else:
-                    query += " AND sale_date <= NOW()"
-                cur.execute(query, params)
-                rows = cur.fetchall() or []
-
+            cur.execute(
+                "SELECT profit FROM sales "
+                "WHERE UPPER(TRIM(branch_id)) = UPPER(TRIM(%s)) "
+                "  AND shift_id = %s",
+                (branch_id, str(shift_id)),
+            )
+            rows = cur.fetchall() or []
             if not rows:
                 return 0.0
 
@@ -273,8 +243,7 @@ def _compute_shift_real_profit(shift_id=None, branch_id=None,
             if df.empty:
                 return 0.0
 
-            # Sum ALL line profits. Do NOT dedupe by receipt_no — a multi-line
-            # receipt has one profit per line and all of them must be counted.
+            # Sum ALL line profits for this shift.
             return float(
                 pd.to_numeric(df["profit"], errors="coerce").fillna(0).sum()
             )
@@ -501,12 +470,12 @@ def end_shift(shift_id, closing_cash, total_sales, profit=None, transactions=0,
     total_sales_float = to_float(total_sales)
     transactions_int = int(to_float(transactions))
 
-    # ---- Real profit from sales ----
+    # ---- Real profit from sales (exact shift_id scope only) ----
     real_profit = _compute_shift_real_profit(
         shift_id=shift_id,
         branch_id=branch_id,
         start_time=row.at[i, "start_time"] if "start_time" in row.columns else None,
-        end_time=None,  # use now
+        end_time=None,
     )
     if real_profit == 0.0 and profit is not None:
         # Fallback to caller-supplied profit only if the recompute produced nothing
@@ -567,7 +536,7 @@ def update_shift_stats(shift_id, cash_sales=0, credit_sales=0,
         to_float(row.at[i, "cash_sales"]) + to_float(row.at[i, "credit_sales"])
     )
 
-    # Recompute real profit from sales for this shift
+    # Recompute real profit from sales for this shift (exact shift_id scope)
     real_profit = _compute_shift_real_profit(
         shift_id=shift_id,
         branch_id=branch_id,
@@ -704,7 +673,7 @@ def get_shift_summary(shift_id, branch_id=None):
     expenses = to_float(shift_dict.get("expenses", 0))
     shift_dict["expected_cash"] = opening_cash + cash_sales + debt_payments - expenses
 
-    # Real profit from sales (overrides stored value for display)
+    # Real profit from sales (exact shift_id scope)
     shift_dict["real_profit"] = _compute_shift_real_profit(
         shift_id=shift_id,
         branch_id=branch_id,

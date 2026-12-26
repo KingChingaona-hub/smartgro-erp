@@ -25,6 +25,11 @@
 #   - Rectangular block layout for the Shift History section:
 #     filter row -> 2x4 metric block -> full-width detail table ->
 #     full-width monthly summary table.
+#   - end_shift() now passes profit=None so shift_manager computes real
+#     profit from sales.profit (exact shift_id scope). The old 30% margin
+#     (cash_sales * 0.3) has been removed.
+#   - Period Summary now rendered as a fixed 2x4 HTML card grid so it stays
+#     horizontal on mobile instead of stacking into a single column.
 
 import streamlit as st
 import pandas as pd
@@ -268,7 +273,7 @@ def get_total_revenue_unduplicated(sales_df):
 
 
 # ==============================
-# SHIFT HISTORY FILTERING + SUMMARY (ADDED)
+# SHIFT HISTORY FILTERING + SUMMARY
 # ==============================
 def _prepare_shift_history(shifts_df, branch_id):
     """
@@ -298,8 +303,6 @@ def _prepare_shift_history(shifts_df, branch_id):
         df["_start_year"] = pd.NA
         df["_start_month"] = pd.NA
 
-    # Per-year, per-branch shift sequence number. Rows are ordered by
-    # start_time ascending so the first shift of each year is #1.
     if "start_time" in df.columns:
         df = df.sort_values("start_time", kind="mergesort")
         df["_seq_in_year"] = (
@@ -308,7 +311,6 @@ def _prepare_shift_history(shifts_df, branch_id):
     else:
         df["_seq_in_year"] = range(1, len(df) + 1)
 
-    # Normalise profit column (if present)
     if "profit" in df.columns:
         df["profit"] = pd.to_numeric(df["profit"], errors="coerce").fillna(0)
     else:
@@ -401,6 +403,30 @@ def _monthly_shift_table(df):
         ["period", "shifts", "opening_cash", "closing_cash",
          "cash_sales", "credit_sales", "revenue", "profit", "variance"]
     ]
+
+
+# ==============================
+# RECTANGULAR SUMMARY GRID (FIXED 2x4 ON MOBILE)
+# ==============================
+def _summary_grid_row(cards):
+    """
+    cards: list of (label, value) tuples. Renders one fixed 4-column row
+    as HTML so it stays horizontal on mobile instead of stacking.
+    """
+    html = (
+        "<div style='display:grid;grid-template-columns:repeat(4,1fr);"
+        "gap:8px;margin-bottom:8px;'>"
+    )
+    for label, value in cards:
+        html += (
+            "<div style='background:#f8f9fb;border:1px solid #e3e6ee;"
+            "border-radius:8px;padding:8px 10px;'>"
+            f"<div style='font-size:11px;color:#666;'>{label}</div>"
+            f"<div style='font-size:16px;font-weight:700;color:#111;'>{value}</div>"
+            "</div>"
+        )
+    html += "</div>"
+    st.markdown(html, unsafe_allow_html=True)
 
 
 # ==============================
@@ -644,11 +670,13 @@ def cash_dashboard():
                             )
                             variance = actual_cash - expected_cash
 
+                            # Real profit is computed inside end_shift from
+                            # sales.profit (exact shift_id scope). No 30% margin.
                             success, result = end_shift(
                                 shift_id=shift_id,
                                 closing_cash=actual_cash,
                                 total_sales=cash_sales + credit_sales,
-                                profit=cash_sales * 0.3,
+                                profit=None,
                                 transactions=len(sales_undup) if not sales_undup.empty else 0,
                                 notes=notes,
                                 branch_id=user_branch,
@@ -726,32 +754,23 @@ def cash_dashboard():
 
             summary = _shift_summary(filtered)
 
-            # ---- ROW 2: 2x4 METRIC BLOCK (RECTANGULAR) ----
+            # ---- ROW 2: FIXED 2x4 SUMMARY GRID (HTML, stays horizontal on mobile) ----
             with st.container(border=True):
                 st.markdown("**Period Summary**")
-                r1c1, r1c2, r1c3, r1c4 = st.columns(4)
-                with r1c1:
-                    st.metric("Shifts in Period", summary["shifts"])
-                with r1c2:
-                    st.metric("Cash Sales", f"${summary['cash_sales']:,.2f}")
-                with r1c3:
-                    st.metric("Credit Sales", f"${summary['credit_sales']:,.2f}")
-                with r1c4:
-                    st.metric("Total Revenue", f"${summary['revenue']:,.2f}")
-
-                r2c1, r2c2, r2c3, r2c4 = st.columns(4)
-                with r2c1:
-                    st.metric("Opening Cash (sum)", f"${summary['opening_cash']:,.2f}")
-                with r2c2:
-                    st.metric("Closing Cash (sum)", f"${summary['closing_cash']:,.2f}")
-                with r2c3:
-                    var = summary["variance"]
-                    if abs(var) > 5:
-                        st.metric("Variance", f"${var:,.2f}", delta_color="inverse")
-                    else:
-                        st.metric("Variance", f"${var:,.2f}")
-                with r2c4:
-                    st.metric("Total Profit", f"${summary['profit']:,.2f}")
+                _summary_grid_row([
+                    ("Shifts in Period", summary["shifts"]),
+                    ("Cash Sales", f"${summary['cash_sales']:,.2f}"),
+                    ("Credit Sales", f"${summary['credit_sales']:,.2f}"),
+                    ("Total Revenue", f"${summary['revenue']:,.2f}"),
+                ])
+                var = summary["variance"]
+                var_text = f"${var:,.2f}"
+                _summary_grid_row([
+                    ("Opening Cash (sum)", f"${summary['opening_cash']:,.2f}"),
+                    ("Closing Cash (sum)", f"${summary['closing_cash']:,.2f}"),
+                    ("Variance", var_text),
+                    ("Total Profit", f"${summary['profit']:,.2f}"),
+                ])
 
             # ---- ROW 3: FULL-WIDTH DETAIL TABLE ----
             with st.container(border=True):
