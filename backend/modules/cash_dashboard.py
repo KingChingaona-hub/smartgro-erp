@@ -11,6 +11,14 @@
 #     another branch can never block starting a new shift.
 #   - All shift start/end calls pass branch_id and branch_name resolved from
 #     the branches table (never from stale session state).
+#
+# ADDED (this revision):
+#   - Shift history now has Month / Year / Date filters.
+#   - Per-month and per-year summary totals.
+#   - Per-branch, per-year shift sequence number that resets at the start
+#     of a new calendar year (history is preserved, only the number resets).
+#     The number is derived from the existing start_time column — no schema
+#     change required.
 
 import streamlit as st
 import pandas as pd
@@ -121,6 +129,7 @@ def _query_open_shift_for_branch(branch_id):
     except Exception as e:
         print(f"[cash_dashboard] open-shift lookup failed: {e}")
         return None
+
 
 def _force_close_shift(shift_id, branch_id, reason=""):
     """Close a stale OPEN shift directly. Returns (ok, message)."""
@@ -253,6 +262,132 @@ def get_total_revenue_unduplicated(sales_df):
 
 
 # ==============================
+# SHIFT HISTORY FILTERING + SUMMARY (ADDED)
+# ==============================
+def _prepare_shift_history(shifts_df, branch_id):
+    """
+    Normalise the shift history frame and return it with a datetime
+    start_time, plus a per-branch, per-year sequence number that resets
+    each calendar year. History is never dropped.
+    """
+    if shifts_df is None or shifts_df.empty:
+        return pd.DataFrame()
+
+    df = shifts_df.copy()
+
+    if "branch_id" in df.columns:
+        df = df[
+            df["branch_id"].astype(str).str.upper()
+            == str(branch_id).upper()
+        ].copy()
+
+    if df.empty:
+        return df
+
+    if "start_time" in df.columns:
+        df["start_time"] = pd.to_datetime(df["start_time"], errors="coerce")
+        df["_start_year"] = df["start_time"].dt.year
+        df["_start_month"] = df["start_time"].dt.month
+    else:
+        df["_start_year"] = pd.NA
+        df["_start_month"] = pd.NA
+
+    # Per-year, per-branch shift sequence number. Rows are ordered by
+    # start_time ascending so the first shift of each year is #1.
+    if "start_time" in df.columns:
+        df = df.sort_values("start_time", kind="mergesort")
+        df["_seq_in_year"] = (
+            df.groupby(df["_start_year"]).cumcount() + 1
+        )
+    else:
+        df["_seq_in_year"] = range(1, len(df) + 1)
+
+    return df
+
+
+def _shift_summary(df):
+    """Return a dict of totals for a filtered shift frame."""
+    if df is None or df.empty:
+        return {
+            "shifts": 0,
+            "opening_cash": 0.0,
+            "closing_cash": 0.0,
+            "cash_sales": 0.0,
+            "credit_sales": 0.0,
+            "revenue": 0.0,
+            "variance": 0.0,
+            "active": 0,
+        }
+
+    def _sum(col):
+        if col not in df.columns:
+            return 0.0
+        return safe_float(
+            pd.to_numeric(df[col], errors="coerce").fillna(0).sum()
+        )
+
+    active = 0
+    if "status" in df.columns:
+        active = int(
+            (df["status"].astype(str).str.upper() == "OPEN").sum()
+        )
+
+    return {
+        "shifts": int(len(df)),
+        "opening_cash": _sum("opening_cash"),
+        "closing_cash": _sum("closing_cash"),
+        "cash_sales": _sum("cash_sales"),
+        "credit_sales": _sum("credit_sales"),
+        "revenue": _sum("cash_sales") + _sum("credit_sales"),
+        "variance": _sum("variance"),
+        "active": active,
+    }
+
+
+def _monthly_shift_table(df):
+    """Aggregate the shift frame by (year, month) for the summary table."""
+    if df is None or df.empty or "_start_year" not in df.columns:
+        return pd.DataFrame()
+
+    working = df.copy()
+    for col in ["opening_cash", "closing_cash", "cash_sales", "credit_sales", "variance"]:
+        if col in working.columns:
+            working[col] = pd.to_numeric(working[col], errors="coerce").fillna(0)
+        else:
+            working[col] = 0.0
+
+    grouped = (
+        working.groupby(["_start_year", "_start_month"], dropna=False)
+        .agg(
+            shifts=("shift_id", "count") if "shift_id" in working.columns
+                   else ("_start_month", "count"),
+            opening_cash=("opening_cash", "sum"),
+            closing_cash=("closing_cash", "sum"),
+            cash_sales=("cash_sales", "sum"),
+            credit_sales=("credit_sales", "sum"),
+            variance=("variance", "sum"),
+        )
+        .reset_index()
+    )
+
+    grouped["revenue"] = grouped["cash_sales"] + grouped["credit_sales"]
+    grouped["period"] = grouped.apply(
+        lambda r: f"{int(r['_start_year'])}-{int(r['_start_month']):02d}"
+        if pd.notna(r["_start_year"]) and pd.notna(r["_start_month"])
+        else "Unknown",
+        axis=1,
+    )
+    grouped = grouped.sort_values(
+        ["_start_year", "_start_month"], ascending=[False, False]
+    )
+
+    return grouped[
+        ["period", "shifts", "opening_cash", "closing_cash",
+         "cash_sales", "credit_sales", "revenue", "variance"]
+    ]
+
+
+# ==============================
 # CASH DASHBOARD
 # ==============================
 def cash_dashboard():
@@ -340,7 +475,6 @@ def cash_dashboard():
                             f"**{branch_name}** ({user_branch}). "
                             f"Add shifts in **Manage Shifts** first."
                         )
-                        # Show a small diagnostic so you can see what's in the DB
                         with st.expander("Diagnostics", expanded=True):
                             try:
                                 sh = load_shifts(branch_id=user_branch)
@@ -392,7 +526,6 @@ def cash_dashboard():
                                 )
 
                             if success:
-                                # Record opening cash against the new shift
                                 try:
                                     set_opening_cash(opening, result)
                                 except Exception as e:
@@ -408,8 +541,6 @@ def cash_dashboard():
                                 st.rerun()
                             else:
                                 st.error(f"Failed to start shift: {message}")
-                                # If a stale OPEN shift exists elsewhere for this branch,
-                                # offer to close it in one click.
                                 stale = _query_open_shift_for_branch(user_branch)
                                 if stale:
                                     st.warning(
@@ -529,58 +660,116 @@ def cash_dashboard():
                             else:
                                 st.error(f"Failed to close shift: {result}")
 
-        # ---------- SHIFT HISTORY ----------
+        # ---------- SHIFT HISTORY (WITH FILTERS + SUMMARY) ----------
         st.markdown("---")
         st.markdown(f"### Shift History — {branch_name} ({user_branch})")
 
-        shifts_df = load_shifts(branch_id=user_branch)
-        if shifts_df is not None and not shifts_df.empty:
-            branch_shifts = shifts_df[
-                shifts_df["branch_id"].astype(str).str.upper()
-                == str(user_branch).upper()
-            ]
+        raw_shifts = load_shifts(branch_id=user_branch)
+        prepared = _prepare_shift_history(raw_shifts, user_branch)
 
-            if not branch_shifts.empty:
-                display_cols = [
-                    "shift_id", "shift_name", "cashier_name", "start_time",
-                    "end_time", "opening_cash", "closing_cash", "cash_sales",
-                    "variance", "status",
-                ]
-                available_cols = [c for c in display_cols if c in branch_shifts.columns]
-                display_shifts = (
-                    branch_shifts[available_cols]
-                    .sort_values("start_time", ascending=False)
-                    .head(20)
-                    .copy()
+        if prepared.empty:
+            st.info(f"No shift records found for {branch_name} ({user_branch})")
+        else:
+            # ---- FILTERS (ADDED) ----
+            f1, f2, f3 = st.columns([1, 1, 2])
+
+            years = sorted(
+                [int(y) for y in prepared["_start_year"].dropna().unique()],
+                reverse=True,
+            )
+            months = list(range(1, 13))
+
+            with f1:
+                year_choice = st.selectbox(
+                    "Year",
+                    ["All"] + years,
+                    index=0,
+                    key=f"cd_hist_year_{user_branch}",
+                )
+            with f2:
+                month_choice = st.selectbox(
+                    "Month",
+                    ["All"] + [f"{m:02d}" for m in months],
+                    index=0,
+                    key=f"cd_hist_month_{user_branch}",
+                )
+            with f3:
+                date_search = st.date_input(
+                    "Specific Date (optional)",
+                    value=None,
+                    key=f"cd_hist_date_{user_branch}",
                 )
 
-                for col in ["start_time", "end_time"]:
-                    if col in display_shifts.columns:
-                        display_shifts[col] = pd.to_datetime(
-                            display_shifts[col], errors="coerce"
-                        ).dt.strftime("%Y-%m-%d %H:%M")
+            filtered = prepared.copy()
+            if year_choice != "All":
+                filtered = filtered[filtered["_start_year"] == int(year_choice)]
+            if month_choice != "All":
+                filtered = filtered[filtered["_start_month"] == int(month_choice)]
+            if date_search is not None:
+                filtered = filtered[
+                    filtered["start_time"].dt.date == pd.Timestamp(date_search).date()
+                ]
 
-                st.dataframe(display_shifts, use_container_width=True, hide_index=True)
+            # ---- SUMMARY FOR THE FILTERED PERIOD ----
+            summary = _shift_summary(filtered)
 
-                total_shifts = len(branch_shifts)
-                total_revenue_undup = safe_float(get_total_revenue_unduplicated(sales_undup))
+            s1, s2, s3, s4 = st.columns(4)
+            with s1:
+                st.metric("Shifts in Period", summary["shifts"])
+            with s2:
+                st.metric("Cash Sales", f"${summary['cash_sales']:,.2f}")
+            with s3:
+                st.metric("Credit Sales", f"${summary['credit_sales']:,.2f}")
+            with s4:
+                st.metric("Total Revenue", f"${summary['revenue']:,.2f}")
 
-                cola, colb, colc = st.columns(3)
-                with cola:
-                    st.metric("Total Shifts", total_shifts)
-                with colb:
-                    st.metric("Total Revenue (Unduplicated)", f"${total_revenue_undup:,.2f}")
-                with colc:
-                    active_count = len(
-                        branch_shifts[
-                            branch_shifts["status"].astype(str).str.upper() == "OPEN"
-                        ]
-                    )
-                    st.metric("Active Shifts", active_count)
+            s5, s6, s7 = st.columns(3)
+            with s5:
+                st.metric("Opening Cash (sum)", f"${summary['opening_cash']:,.2f}")
+            with s6:
+                st.metric("Closing Cash (sum)", f"${summary['closing_cash']:,.2f}")
+            with s7:
+                var = summary["variance"]
+                if abs(var) > 5:
+                    st.metric("Variance", f"${var:,.2f}", delta_color="inverse")
+                else:
+                    st.metric("Variance", f"${var:,.2f}")
+
+            # ---- DETAIL TABLE (with per-year sequence number) ----
+            st.markdown("#### Shift Records")
+            display_cols = [
+                "_seq_in_year", "shift_id", "shift_name", "cashier_name",
+                "start_time", "end_time", "opening_cash", "closing_cash",
+                "cash_sales", "variance", "status",
+            ]
+            available_cols = [c for c in display_cols if c in filtered.columns]
+            display_shifts = (
+                filtered[available_cols]
+                .sort_values("start_time", ascending=False)
+                .head(50)
+                .copy()
+            )
+
+            if "_seq_in_year" in display_shifts.columns:
+                display_shifts = display_shifts.rename(
+                    columns={"_seq_in_year": "shift_no (this year)"}
+                )
+
+            for col in ["start_time", "end_time"]:
+                if col in display_shifts.columns:
+                    display_shifts[col] = pd.to_datetime(
+                        display_shifts[col], errors="coerce"
+                    ).dt.strftime("%Y-%m-%d %H:%M")
+
+            st.dataframe(display_shifts, use_container_width=True, hide_index=True)
+
+            # ---- MONTHLY SUMMARY TABLE (ADDED) ----
+            st.markdown("#### Monthly Summary")
+            monthly = _monthly_shift_table(filtered)
+            if not monthly.empty:
+                st.dataframe(monthly, use_container_width=True, hide_index=True)
             else:
-                st.info(f"No shift history found for {branch_name} ({user_branch})")
-        else:
-            st.info(f"No shift records found for {branch_name} ({user_branch})")
+                st.info("No monthly totals for the selected filters.")
 
     # ==============================
     # TAB 2: TODAY'S REPORT
