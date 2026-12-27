@@ -1,14 +1,12 @@
 # backend/modules/pos.py
-# UPDATED:
-#   ... (all original items 1-12 preserved)
-#
-# LAYOUT:
-#   - Everything is inside compact grid blocks (4x4, 3x3, 2x2).
-#   - Sale area rebuilt as a 4-column grid of small bordered blocks:
-#     Quick Products | Search | Product Info | Add to Cart
-#     Cart (4-col rows) | Totals (3-col) | Customer (2-col) | Payment (2-col)
-#     | Actions (2-col)
-#   - No logic changes.
+# FINAL:
+#   - 4x4 grid sale area (Quick Products | Search | Product Info | Add to Cart
+#     / Cart | Totals | Customer | Payment / Actions).
+#   - Checkout-complete card ALWAYS shows after checkout
+#     (condition is just `checkout_complete == True`, no receipt-text gate).
+#   - Receipt preview tolerates empty receipt text.
+#   - Find / Reprint Receipt card + Last Receipt thermal print retained.
+#   - All original POS behaviour preserved.
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -665,13 +663,6 @@ def _grid_row(cells, n_cols=4):
     st.markdown(html, unsafe_allow_html=True)
 
 
-def _block(title, body_fn):
-    """Render a small bordered block with a title and a body callback."""
-    with st.container(border=True):
-        st.markdown(f"**{title}**")
-        body_fn()
-
-
 # ==============================
 # POS PAGE
 # ==============================
@@ -711,9 +702,9 @@ def pos_page():
     st.markdown("---")
 
     # ============================================================
-    # CHECKOUT COMPLETE MODE (GRID CARD)
+    # CHECKOUT COMPLETE MODE (GRID CARD) — FIXED CONDITION
     # ============================================================
-    if st.session_state.get("checkout_complete", False) and st.session_state.get("receipt", ""):
+    if st.session_state.get("checkout_complete", False):
         with st.container(border=True):
             st.subheader("Checkout Complete - Receipt")
             st.success("Transaction completed successfully.")
@@ -757,9 +748,13 @@ def pos_page():
                     )
                     st.components.v1.html(html_receipt, height=400, scrolling=True)
                 else:
-                    st.text_area("Receipt preview", st.session_state.receipt,
-                                 height=200, key="receipt_preview_complete")
-                pdf_file = generate_receipt_pdf(st.session_state.receipt)
+                    st.text_area(
+                        "Receipt preview",
+                        st.session_state.get("receipt", "") or "(no receipt text)",
+                        height=200,
+                        key="receipt_preview_complete",
+                    )
+                pdf_file = generate_receipt_pdf(st.session_state.get("receipt", ""))
                 if pdf_file:
                     st.download_button("Download PDF", data=pdf_file,
                                        file_name=f"receipt_{st.session_state.get('last_receipt_no', 'receipt')}.pdf",
@@ -835,7 +830,6 @@ def pos_page():
                             if st.button(label, key=f"receipt_result_{idx}_{rec['receipt_no']}",
                                          use_container_width=True):
                                 st.session_state.receipt_search_selected = rec.to_dict()
-
         selected = st.session_state.get("receipt_search_selected")
         if selected:
             st.markdown("---")
